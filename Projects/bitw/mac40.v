@@ -50,12 +50,12 @@ module rx_mac (
             if (t_len(gdata[66*k +: 66]) != 4'd8) begin t_found = 1'b1; t_at = k[3:0]; t_n = t_len(gdata[66*k +: 66]); end
         end
     end
-    reg          a_v, a_sop, b_v, b_sop, b_eop;      // A = ending frame's final word, B = current frame's word
+    reg          a_v, a_sop, b_v, b_sop, b_eop, b_fe;  // A = ending frame's final word, B = current frame's word, b_fe = forced error (truncated)
     reg  [5:0]   a_lb, b_lb;
     reg          n_inf, n_first, n_ending, n_endfirst; reg [2:0] n_sh, n_endsh, n_endq; reg [3:0] n_endn;
     wire         s_after_t = s_found && (!t_found || s_at > t_at);
     always_comb begin
-        a_v = 1'b0; a_sop = 1'b0; a_lb = 6'd0; b_v = 1'b0; b_sop = 1'b0; b_eop = 1'b0; b_lb = 6'd32;
+        a_v = 1'b0; a_sop = 1'b0; a_lb = 6'd0; b_v = 1'b0; b_sop = 1'b0; b_eop = 1'b0; b_fe = 1'b0; b_lb = 6'd32;
         n_inf = inf; n_first = first; n_sh = sh; n_ending = ending && !gvalid; n_endsh = endsh; n_endq = endq; n_endn = endn; n_endfirst = endfirst;   // hold across invalid (marker) cycles
         if (gvalid) begin
             if (ending) begin a_v = 1'b1; a_sop = endfirst; a_lb = {endq - endsh, 3'd0} + {2'd0, endn}; end
@@ -65,6 +65,8 @@ module rx_mac (
                     b_eop = 1'b1; b_lb = {3'd4 + t_at[2:0] - sh, 3'd0} + {2'd0, t_n}; n_inf = 1'b0;
                 end else if (t_found) begin                                 // T beyond this word: final word next cycle
                     n_ending = 1'b1; n_endsh = sh; n_endq = t_at[2:0]; n_endn = t_n; n_endfirst = 1'b0; n_inf = 1'b0;
+                end else if (s_found) begin                                 // a new frame starts before this one ended: truncated
+                    b_eop = 1'b1; b_fe = 1'b1; n_inf = 1'b0;
                 end
             end else if (s_found && t_found && t_at > s_at) begin          // frame starts and ends in this group
                 n_ending = 1'b1; n_endsh = s_at[2:0] + 3'd1; n_endq = t_at[2:0]; n_endn = t_n; n_endfirst = 1'b1;
@@ -87,34 +89,34 @@ module rx_mac (
     initial for (qi = 0; qi < 16; qi = qi + 1) q[qi] = 265'd0;
     always @(posedge clk) begin
         if (a_v) q[wp[3:0]] <= {1'b0, a_sop, 1'b1, a_lb, wordE};
-        if (b_v) q[(wp + {4'd0, a_v}) & 5'h0F] <= {1'b0, b_sop, b_eop, b_lb, word};
+        if (b_v) q[(wp + {4'd0, a_v}) & 5'h0F] <= {b_fe, b_sop, b_eop, b_lb, word};
         wp <= wp + {4'd0, a_v} + {4'd0, b_v};
         if (!q_empty) rp <= rp + 5'd1;
     end
     wire         w_v   = !q_empty;
     wire [264:0] w     = q[rp[3:0]];
-    wire         w_sop = w[263], w_eop = w[262];
+    wire         w_sop = w[263], w_eop = w[262], w_fe = w[264];
     wire [5:0]   w_lb  = w[261:256];
     wire [255:0] w_d   = w[255:0];
     // ================= stage 2: FCS strip with one pending word; CRC on the unstripped stream =================
-    reg          pv = 1'b0, psop = 1'b0, pfinal = 1'b0;
+    reg          pv = 1'b0, psop = 1'b0, pfinal = 1'b0, pfe = 1'b0, efe = 1'b0;
     reg  [5:0]   plb = 6'd32;
     reg  [255:0] pd = 256'd0;
     reg          ev = 1'b0, esop = 1'b0, eeop = 1'b0, eshort = 1'b0;
     reg  [5:0]   elb = 6'd32;
     reg  [255:0] ed = 256'd0;
     always @(posedge clk) begin
-        ev <= 1'b0; esop <= 1'b0; eeop <= 1'b0; elb <= 6'd32; eshort <= 1'b0;
+        ev <= 1'b0; esop <= 1'b0; eeop <= 1'b0; elb <= 6'd32; eshort <= 1'b0; efe <= 1'b0;
         if (pv && pfinal) begin                                 // flush a stored final word
-            ev <= 1'b1; esop <= psop; eeop <= 1'b1; ed <= pd; elb <= plb; pv <= 1'b0; pfinal <= 1'b0;
-            if (w_v) begin pv <= 1'b1; psop <= w_sop; pd <= w_d; plb <= w_eop ? w_lb - 6'd4 : 6'd32; pfinal <= w_eop; if (w_eop && w_lb <= 6'd4) begin pv <= 1'b0; pfinal <= 1'b0; eshort <= 1'b1; end end
+            ev <= 1'b1; esop <= psop; eeop <= 1'b1; ed <= pd; elb <= plb; efe <= pfe; pv <= 1'b0; pfinal <= 1'b0;
+            if (w_v) begin pv <= 1'b1; psop <= w_sop; pd <= w_d; plb <= w_eop ? w_lb - 6'd4 : 6'd32; pfinal <= w_eop; pfe <= w_fe; if (w_eop && w_lb <= 6'd4) begin pv <= 1'b0; pfinal <= 1'b0; eshort <= 1'b1; end end
         end else if (w_v) begin
             if (w_eop && !w_sop && pv && (w_lb <= 6'd4)) begin   // FCS reaches into the previous word
-                ev <= 1'b1; esop <= psop; eeop <= 1'b1; ed <= pd; elb <= 6'd28 + w_lb; pv <= 1'b0;
+                ev <= 1'b1; esop <= psop; eeop <= 1'b1; ed <= pd; elb <= 6'd28 + w_lb; efe <= w_fe; pv <= 1'b0;
             end else begin
                 if (pv) begin ev <= 1'b1; esop <= psop; ed <= pd; end
                 if (w_eop && (w_lb <= 6'd4)) begin pv <= 1'b0; eshort <= 1'b1; end   // runt
-                else begin pv <= 1'b1; psop <= w_sop; pd <= w_d; plb <= w_eop ? w_lb - 6'd4 : 6'd32; pfinal <= w_eop; end
+                else begin pv <= 1'b1; psop <= w_sop; pd <= w_d; plb <= w_eop ? w_lb - 6'd4 : 6'd32; pfinal <= w_eop; pfe <= w_fe; end
             end
         end
     end
@@ -131,12 +133,12 @@ module rx_mac (
         if (fin_v) bad_q <= (crc_out != 32'hDEBB_20E3);
     end
     // two delay stages so that bad_q is settled when the (stripped) eop word comes out
-    reg          d1v = 1'b0, d1sop = 1'b0, d1eop = 1'b0, d2v = 1'b0, d2sop = 1'b0, d2eop = 1'b0;
+    reg          d1v = 1'b0, d1sop = 1'b0, d1eop = 1'b0, d2v = 1'b0, d2sop = 1'b0, d2eop = 1'b0, d1fe = 1'b0, d2fe = 1'b0;
     reg  [5:0]   d1lb = 6'd32, d2lb = 6'd32;
     reg  [255:0] d1d = 256'd0, d2d = 256'd0;
     always @(posedge clk) begin
-        d1v <= ev; d1sop <= esop; d1eop <= eeop; d1lb <= elb; d1d <= ed;
-        d2v <= d1v; d2sop <= d1sop; d2eop <= d1eop; d2lb <= d1lb; d2d <= d1d;
+        d1v <= ev; d1sop <= esop; d1eop <= eeop; d1lb <= elb; d1d <= ed; d1fe <= efe;
+        d2v <= d1v; d2sop <= d1sop; d2eop <= d1eop; d2lb <= d1lb; d2d <= d1d; d2fe <= d1fe;
     end
     // ================= stage 3: MAC-control filter, error flag, counters =================
     reg        skip = 1'b0;
@@ -151,11 +153,11 @@ module rx_mac (
         if (d2v) begin
             if (d2sop) skip <= is_ctrl;
             if (!(d2sop ? is_ctrl : skip)) begin
-                fv <= 1'b1; fsop <= d2sop; feop <= d2eop; fd <= d2d; flb <= d2lb; ferr <= d2eop && bad_q;
+                fv <= 1'b1; fsop <= d2sop; feop <= d2eop; fd <= d2d; flb <= d2lb; ferr <= d2eop && (bad_q || d2fe);
             end
             if (d2eop) begin
                 if (d2sop ? is_ctrl : skip) cnt_ctrl <= cnt_ctrl + 32'd1;
-                else begin cnt_frames <= cnt_frames + 32'd1; if (bad_q) cnt_crc <= cnt_crc + 32'd1; end
+                else begin cnt_frames <= cnt_frames + 32'd1; if (bad_q || d2fe) cnt_crc <= cnt_crc + 32'd1; end
             end
         end
         if (eshort) cnt_short <= cnt_short + 32'd1;
@@ -177,7 +179,8 @@ module fw_fifo (
     output wire [5:0]   olb,
     output wire [255:0] od,
     input  wire         ordy,                       // pop
-    output wire [31:0]  n_out
+    output wire [31:0]  n_out,
+    output wire [31:0]  dbg
 );
     wire        wfull, tfull, rempty, tempty;
     wire [12:0] wused;
@@ -221,6 +224,7 @@ module fw_fifo (
         if (sync_rclr[1] ^ sync_rclr[2]) nout <= 32'd0;
     end
     assign n_out = nout;
+    assign dbg = {wused, 3'd0, wfull, tfull, rempty, tempty, 4'd0, credit};
 endmodule
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -242,7 +246,8 @@ module tx_mac (
     output reg  [263:0] gd = 264'd0,
     input  wire         gpop,
     input  wire         clr,
-    output wire [31:0]  n_frames, n_pause
+    output wire [31:0]  n_frames, n_pause,
+    output wire [31:0]  dbg
 );
     localparam [65:0] IDLE = {2'b10, 64'h0000_0000_0000_001E};
     localparam [65:0] SBLK = {2'b10, 8'hD5, 8'h55, 8'h55, 8'h55, 8'h55, 8'h55, 8'h55, 8'h78};
@@ -307,7 +312,7 @@ module tx_mac (
     wire [5:0]   s_lbp = pad ? 6'd28 : s_lb;
     reg  [255:0] s_dp;
     integer      pb;
-    always_comb begin s_dp = s_d; if (s_eop) for (pb = 0; pb < 32; pb = pb + 1) if (pb >= s_lb) s_dp[8*pb +: 8] = 8'd0; end
+    always @* begin s_dp = s_d; for (pb = 0; pb < 32; pb = pb + 1) if (s_eop && pb >= s_lb) s_dp[8*pb +: 8] = 8'd0; end
     always @(posedge clk) if (adv) begin
         v0 <= s_v; sop0 <= s_sop; eop0 <= s_eop; err0 <= s_err; lb0 <= s_lbp; d0 <= s_dp;
         if (s_v) second <= s_sop;
@@ -390,4 +395,5 @@ module tx_mac (
         if (sync_clr[1] ^ sync_clr[2]) begin cnt_f <= 32'd0; cnt_p <= 32'd0; end
     end
     assign n_frames = cnt_f; assign n_pause = cnt_p;
+    assign dbg = {hold_q, 8'd0, gv, inframe, pz_act, pz_pend, blocked, holding, st};
 endmodule

@@ -37,7 +37,7 @@ module tb_mac;
     // ---------------- link A ----------------
     wire ga_v; wire [263:0] ga_d; wire ga_pop; wire [31:0] txa_nf, txa_np;
     tx_mac txa (.clk(clk_a), .iv(sv), .isop(ssop), .ieop(seop), .ierr(serr), .ilb(slb), .id(sd), .irdy(srdy), .pause_req(1'b0), .pause_quanta(16'd0), .hold_req(1'b0), .hold_quanta(16'd0), .quantum_cycles(4'd2), .src_mac(48'h02CA7A000001),
-                .gv(ga_v), .gd(ga_d), .gpop(ga_pop), .clr(1'b0), .n_frames(txa_nf), .n_pause(txa_np));
+                .gv(ga_v), .gd(ga_d), .gpop(ga_pop), .clr(1'b0), .n_frames(txa_nf), .n_pause(txa_np), .dbg());
     wire [63:0] a0, a1, a2, a3;
     pcs_tx pa (.clk(clk_a), .no_am(1'b0), .txinv(4'b0), .src_valid(ga_v), .src_data(ga_d), .src_pop(ga_pop), .txd0(a0), .txd1(a1), .txd2(a2), .txd3(a3), .n_groups());
     reg [63:0] d1 = 0, d2a = 0, d2b = 0, d3a = 0, d3b = 0, d3c = 0;
@@ -57,13 +57,13 @@ module tb_mac;
     // ---------------- FIFO A -> B ----------------
     wire fb_v, fb_sop, fb_eop, fb_err, fb_rdy; wire [5:0] fb_lb; wire [255:0] fb_d; wire [31:0] ff_in, ff_drop, ff_lvl, ff_out;
     fw_fifo ff (.wclk(clk_a), .wclr(1'b0), .iv(fa_v), .isop(fa_sop), .ieop(fa_eop), .ierr(fa_err), .ilb(fa_lb), .id(fa_d), .n_in(ff_in), .n_drop(ff_drop), .n_level(ff_lvl),
-                .rclk(clk_b), .rclr(1'b0), .ov(fb_v), .osop(fb_sop), .oeop(fb_eop), .oerr(fb_err), .olb(fb_lb), .od(fb_d), .ordy(fb_rdy), .n_out(ff_out));
+                .rclk(clk_b), .rclr(1'b0), .ov(fb_v), .osop(fb_sop), .oeop(fb_eop), .oerr(fb_err), .olb(fb_lb), .od(fb_d), .ordy(fb_rdy), .n_out(ff_out), .dbg());
     // ---------------- link B (with a PAUSE injected every so often) ----------------
     reg pz = 0; integer pzc = 0;
     always @(posedge clk_b) begin pz <= 0; pzc <= pzc + 1; if (pzc % 20000 == 19999) pz <= 1; end
     wire gb_v; wire [263:0] gb_d; wire gb_pop; wire [31:0] txb_nf, txb_np;
     tx_mac txb (.clk(clk_b), .iv(fb_v), .isop(fb_sop), .ieop(fb_eop), .ierr(fb_err), .ilb(fb_lb), .id(fb_d), .irdy(fb_rdy), .pause_req(pz), .pause_quanta(16'hFFFF), .hold_req(1'b0), .hold_quanta(16'd0), .quantum_cycles(4'd2), .src_mac(48'h02CA7A000002),
-                .gv(gb_v), .gd(gb_d), .gpop(gb_pop), .clr(1'b0), .n_frames(txb_nf), .n_pause(txb_np));
+                .gv(gb_v), .gd(gb_d), .gpop(gb_pop), .clr(1'b0), .n_frames(txb_nf), .n_pause(txb_np), .dbg());
     wire [63:0] b0, b1, b2, b3;
     pcs_tx pb (.clk(clk_b), .no_am(1'b0), .txinv(4'b0), .src_valid(gb_v), .src_data(gb_d), .src_pop(gb_pop), .txd0(b0), .txd1(b1), .txd2(b2), .txd3(b3), .n_groups());
     wire [63:0] pb_ [0:3]; assign pb_[0] = b0; assign pb_[1] = b1; assign pb_[2] = b2; assign pb_[3] = b3;

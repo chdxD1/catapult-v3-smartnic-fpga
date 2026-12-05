@@ -19,7 +19,7 @@ CAP = {"n": 0x10000, "q": 0x20000}
 RATE = {"n": 201.416, "q": 161.133}
 REG = {"lctl": 0x00, "lstat": 0x10, "freq": 0x20, "am": 0x60, "bad": 0xA0, "blk": 0xE0, "align": 0x120, "amg": 0x130,
        "rxf": 0x140, "rxcrc": 0x150, "rxctrl": 0x160, "rxshort": 0x170, "fin": 0x180, "fdrop": 0x190, "flvl": 0x1A0, "fout": 0x1B0,
-       "txf": 0x1C0, "txpz": 0x1D0, "txg": 0x1E0, "vpass": 0x1F0, "vdrop": 0x200, "vswap": 0x210, "vpush": 0x220, "vpop": 0x230}
+       "txf": 0x1C0, "txpz": 0x1D0, "txg": 0x1E0, "vpass": 0x1F0, "vdrop": 0x200, "vswap": 0x210, "vpush": 0x220, "vpop": 0x230, "txdbg": 0x240, "ffdbg": 0x250}
 TBL = {"n": 0x30000, "q": 0x34000}
 ACT = {"pass": 0, "drop": 1, "swap": 2, "push": 3, "pop": 4}
 
@@ -40,6 +40,9 @@ def status(b, s):
     print(f"  rx_mac: frames {rd('rxf')}  crc errors {rd('rxcrc')}  pause/ctrl dropped {rd('rxctrl')}  runts {rd('rxshort')}   pause gen {'on' if ctl >> 23 & 1 else 'off'}")
     print(f"  fifo (fed by this RX): in {rd('fin')}  drops {rd('fdrop')}  level {rd('flvl')} words  out {rd('fout')}   |   this TX: frames {rd('txf')}  pause frames {rd('txpz')}  groups {rd('txg')}")
     print(f"  vlan table {'BYPASSED' if ctl >> 25 & 1 else 'active'}: pass {rd('vpass')}  drop {rd('vdrop')}  swap {rd('vswap')}  push {rd('vpush')}  pop {rd('vpop')}")
+    td = rd('txdbg'); fdb = rd('ffdbg')
+    print(f"  tx_mac: st {td & 3} holding {td >> 2 & 1} blocked {td >> 3 & 1} pz_pend {td >> 4 & 1} pz_act {td >> 5 & 1} inframe {td >> 6 & 1} gv {td >> 7 & 1} hold_q {td >> 16}   "
+          f"fifo: used {fdb >> 19} full {fdb >> 15 & 1} tokfull {fdb >> 14 & 1} empty {fdb >> 13 & 1} tokempty {fdb >> 12 & 1} credit {fdb & 0xFF}")
 
 def main():
     ap = argparse.ArgumentParser()

@@ -20,6 +20,7 @@ What this means in practice:
 | NIC lanes: listener and PRBS | `niclisten`, `nicprbs`, `nicprbs50` | lane mapping, polarity and bit error rate against the ConnectX-4 Lx in `mstlink` test mode |
 | NIC lanes: the same soft PCS at 12.890625 Gb/s | `qsfp40am` revision `nic40am` | **the ConnectX-4 Lx links up at 50GbE** (`enp…` carrier, frames decoded) |
 | Bump-in-the-wire with MAC layer | `bitw` | both PCS back to back, frames reassembled into 256-bit words (`mac40.v`): FCS checked on receive and regenerated on transmit, store-and-forward FIFO, PAUSE terminated per link, honoured (the link's transmitter stalls) and generated from the FIFO level. host ↔ NIC ↔ FPGA ↔ QSFP ↔ second NIC is a transparent L2 wire: ping ~40 µs, 24 Gb/s TCP each way (limited by the second NIC's PCIe slot), zero drops and zero CRC errors with flow control end to end; simulated end to end in `bitw/sim` before every build |
+| VLAN forwarding table | `bitw` (`vlan.v`) | per side a host-written 4096-entry table keyed by the frame's VLAN id (0 = untagged): pass, drop, rewrite, push or pop a tag; frames shorter than 60 bytes after a pop are padded. Verified with VLAN subinterfaces on both NICs (`Tools/vlan_test.sh`) |
 
 ## Findings that are not in the reference repo
 - **The NIC side is Mellanox 50GBASE-KR4 = 40GBASE-R at 12.890625 Gb/s per lane.** `mstconfig` names the firmware "Longs Peak - ConnectX-4 Lx EN 50GE (4X12.89) 1P to FPGA"; it offers only that mode (`PTYS` bit 19), forced, no FEC, no auto-negotiation, no link training. The 40GBASE-R PCS (64b/66b, one scrambler over the four lanes, Clause 82 markers every 16384 blocks) at 12.89 Gb/s makes the NIC declare link up.
@@ -44,7 +45,7 @@ The ConnectX-4 Lx's PCIe x8 leaves the card on the OCuLink connector, which is t
 Quartus Prime Standard 25.1 (the Arria 10 GX 1150 needs a licence). `Tools/build.sh <project> [revision]` regenerates the Platform Designer system from the `.tcl` when it changed and compiles; `Tools/program.sh <sof>` converts to SVF, removes the PCIe device, loads over JTAG with the system OpenOCD and rescans the bus. The designs contain an internal power-on reset for the PCIe hard IP, so no reboot is needed between loads. Compile times are 6 to 25 minutes depending on the project.
 
 ## TODO
-- VLAN parsing and a context map (port + VLAN → VRF / L2 domain) on the NIC side
+- context map (VLAN → VRF / L2 domain) and per-context handling on top of the VLAN table
 - punt channel to a control VF with a double VLAN tag, so a container with FRR can answer ARP/ND and run BGP while the FPGA forwards
 - one lookup table for IP longest-prefix and MAC matches, next-hop table, policy routing and mirroring rules
 - VXLAN encapsulation towards the QSFP side

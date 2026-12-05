@@ -79,6 +79,7 @@ module bitw (
     wire [31:0]  f_in [0:1], f_drop [0:1], f_lvl [0:1], f_out [0:1];        // fw_fifo written by side s's RX (read by the other TX)
     wire [31:0]  tx_f [0:1], tx_pz [0:1];                                    // tx_mac of side s
     wire [31:0]  vl_pass [0:1], vl_drop [0:1], vl_swap [0:1], vl_push [0:1], vl_pop [0:1];   // vlan_proc of side s
+    wire [31:0]  tx_dbg [0:1], ff_dbg [0:1];
     wire [11:0]  tbl_addr [0:1];
     wire [31:0]  tbl_q [0:1];
     reg  [1:0]   sync_xrst [0:1];
@@ -111,7 +112,7 @@ module bitw (
         tx_mac txm (.clk(txclk[s][0]), .iv(ov[s]), .isop(osop[s]), .ieop(oeop[s]), .ierr(oerr[s]), .ilb(olb[s]), .id(od[s]), .irdy(ordy[s]),
                     .pause_req(pz_req[s]), .pause_quanta(pz_q[s]), .src_mac(48'h02CA7A000000 | (s + 1)),
                     .hold_req(hold_req[s]), .hold_quanta(hold_q[s]), .quantum_cycles(4'd2),
-                    .gv(sv[s]), .gd(sd[s]), .gpop(sp[s]), .clr(lctl[s][17]), .n_frames(tx_f[s]), .n_pause(tx_pz[s]));
+                    .gv(sv[s]), .gd(sd[s]), .gpop(sp[s]), .clr(lctl[s][17]), .n_frames(tx_f[s]), .n_pause(tx_pz[s]), .dbg(tx_dbg[s]));
         // RX lanes + capture
         wire [3:0]   lval, lam, llock;
         wire [263:0] lblk;
@@ -178,7 +179,7 @@ module bitw (
         fw_fifo ff (.wclk(rxclk[s][0]), .wclr(lctl[s][17]), .iv(xv), .isop(xsop), .ieop(xeop), .ierr(xerr), .ilb(xlb), .id(xd),
                     .n_in(f_in[s]), .n_drop(f_drop[s]), .n_level(f_lvl[s]),
                     .rclk(txclk[1 - s][0]), .rclr(lctl[1 - s][17]), .ov(ov[1 - s]), .osop(osop[1 - s]), .oeop(oeop[1 - s]), .oerr(oerr[1 - s]), .olb(olb[1 - s]), .od(od[1 - s]),
-                    .ordy(ordy[1 - s]), .n_out(f_out[s]));
+                    .ordy(ordy[1 - s]), .n_out(f_out[s]), .dbg(ff_dbg[s]));
         // PAUSE towards this side's link partner when the FIFO it feeds runs full (lctl[23] enables; off by default)
         reg         lvl_hi = 1'b0, lvl_lo = 1'b1;                 // rxclk domain
         always @(posedge rxclk[s][0]) begin lvl_hi <= (f_lvl[s] > 32'd4096); lvl_lo <= (f_lvl[s] < 32'd2048); end
@@ -231,6 +232,7 @@ module bitw (
         .nrxf_export (rx_f[0]), .nrxcrc_export (rx_crc[0]), .nrxctrl_export (rx_ctrl[0]), .nrxshort_export (rx_short[0]),
         .nfin_export (f_in[0]), .nfdrop_export (f_drop[0]), .nflvl_export (f_lvl[0]), .nfout_export (f_out[0]), .ntxf_export (tx_f[0]), .ntxpz_export (tx_pz[0]), .ntxg_export (n_txg[0]),
         .nvpass_export (vl_pass[0]), .nvdrop_export (vl_drop[0]), .nvswap_export (vl_swap[0]), .nvpush_export (vl_push[0]), .nvpop_export (vl_pop[0]),
+        .ntxdbg_export (tx_dbg[0]), .nffdbg_export (ff_dbg[0]),
         // side Q registers
         .qlctl_export (lctl[1]), .qlstat_export (lstat[1]),
         .qfreq0_export (freq[1][0]), .qfreq1_export (freq[1][1]), .qfreq2_export (freq[1][2]), .qfreq3_export (freq[1][3]),
@@ -241,6 +243,7 @@ module bitw (
         .qrxf_export (rx_f[1]), .qrxcrc_export (rx_crc[1]), .qrxctrl_export (rx_ctrl[1]), .qrxshort_export (rx_short[1]),
         .qfin_export (f_in[1]), .qfdrop_export (f_drop[1]), .qflvl_export (f_lvl[1]), .qfout_export (f_out[1]), .qtxf_export (tx_f[1]), .qtxpz_export (tx_pz[1]), .qtxg_export (n_txg[1]),
         .qvpass_export (vl_pass[1]), .qvdrop_export (vl_drop[1]), .qvswap_export (vl_swap[1]), .qvpush_export (vl_push[1]), .qvpop_export (vl_pop[1]),
+        .qtxdbg_export (tx_dbg[1]), .qffdbg_export (ff_dbg[1]),
         // VLAN tables (s2 = fabric read port in the rx clock domain)
         .tbln_clk2_clk (rxclk[0][0]), .tbln_reset2_reset (1'b0), .tbln_reset2_reset_req (1'b0), .tbln_s2_address (tbl_addr[0]), .tbln_s2_chipselect (1'b1), .tbln_s2_clken (1'b1), .tbln_s2_write (1'b0), .tbln_s2_writedata (32'd0), .tbln_s2_byteenable (4'hF), .tbln_s2_readdata (tbl_q[0]),
         .tblq_clk2_clk (rxclk[1][0]), .tblq_reset2_reset (1'b0), .tblq_reset2_reset_req (1'b0), .tblq_s2_address (tbl_addr[1]), .tblq_s2_chipselect (1'b1), .tblq_s2_clken (1'b1), .tblq_s2_write (1'b0), .tblq_s2_writedata (32'd0), .tblq_s2_byteenable (4'hF), .tblq_s2_readdata (tbl_q[1]),

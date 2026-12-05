@@ -16,6 +16,8 @@
 #     +0x1C0 tx_mac frames sent, +0x1D0 PAUSE frames sent, +0x1E0 groups sent by this side's pcs_tx
 #            lctl[23] = enable PAUSE generation (off after reset), lctl[25] = bypass the VLAN table
 #     +0x1F0 VLAN pass, +0x200 drop, +0x210 swap, +0x220 push, +0x230 pop counters
+#     +0x240 tx_mac debug {hold_q[15:0], 8'b0, gv, inframe, pz_act, pz_pend, blocked, holding, st[1:0]}
+#     +0x250 fifo debug {wused[12:0], 3'b0, wfull, tfull, rempty, tempty, 4'b0, credit[7:0]} (FIFO fed by this RX)
 #   VLAN tables (4096 x 32 bit, index = VLAN id, 0 = untagged; entry [3:0] action 0 pass 1 drop 2 swap 3 push 4 pop,
 #   [15:4] vid, [18:16] pcp): side N at 0x30000, side Q at 0x34000 (32-bit words)
 #   capture RAMs (1024 x 128 bit per lane): side N lanes at 0x10000 + n*0x4000, side Q at 0x20000 + n*0x4000
@@ -76,7 +78,7 @@ set pios {pio_leds Output 9 85 0x000  pio_magic Input 32 0 0x010  pio_uptime Inp
           pio_status Input 32 0 0x050  pio_temp Input 32 0 0x180}
 set sidebase(n) 0x400
 set sidebase(q) 0x700
-set sideregs {lctl lstat freq0 freq1 freq2 freq3 am0 am1 am2 am3 bad0 bad1 bad2 bad3 blk0 blk1 blk2 blk3 align amg rxf rxcrc rxctrl rxshort fin fdrop flvl fout txf txpz txg vpass vdrop vswap vpush vpop}
+set sideregs {lctl lstat freq0 freq1 freq2 freq3 am0 am1 am2 am3 bad0 bad1 bad2 bad3 blk0 blk1 blk2 blk3 align amg rxf rxcrc rxctrl rxshort fin fdrop flvl fout txf txpz txg vpass vdrop vswap vpush vpop txdbg ffdbg}
 foreach s {n q} {
     set off 0
     foreach r $sideregs {

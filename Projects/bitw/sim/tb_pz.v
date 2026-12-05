@@ -5,7 +5,7 @@ module tb_pz;   // one frame through tx_mac -> pcs_tx -> lanes -> align -> rx_ma
     reg sv = 0, ssop = 0, seop = 0; reg [5:0] slb = 32; reg [255:0] sd = 0; wire srdy;
     wire gv; wire [263:0] gd; wire gpop;
     tx_mac tx (.clk(clk), .iv(sv), .isop(ssop), .ieop(seop), .ierr(1'b0), .ilb(slb), .id(sd), .irdy(srdy), .pause_req(pzreq), .pause_quanta(16'hFFFF), .hold_req(1'b0), .hold_quanta(16'd0), .quantum_cycles(4'd2), .src_mac(48'h02CA7A000001),
-               .gv(gv), .gd(gd), .gpop(gpop), .clr(1'b0), .n_frames(), .n_pause());
+               .gv(gv), .gd(gd), .gpop(gpop), .clr(1'b0), .n_frames(), .n_pause(), .dbg());
     wire [63:0] a0, a1, a2, a3;
     pcs_tx p (.clk(clk), .no_am(1'b0), .txinv(4'b0), .src_valid(gv), .src_data(gd), .src_pop(gpop), .txd0(a0), .txd1(a1), .txd2(a2), .txd3(a3), .n_groups());
     wire [63:0] la [0:3]; assign la[0] = a0; assign la[1] = a1; assign la[2] = a2; assign la[3] = a3;
