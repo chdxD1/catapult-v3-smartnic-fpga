@@ -15,3 +15,6 @@ set_false_path -to [get_registers {*sync_*}]
 set_false_path -to [get_registers {*pio_lstat*}]
 set_false_path -from [get_registers {por_cnt[19]}]
 # the soft TX PCS runs on tx_clkout of channel 0 and feeds all four channels' tx_coreclkin (same ATX PLL)
+# received-PAUSE quanta cross from a lane's rx clock to the same channel's tx clock behind a toggle synchroniser;
+# both clocks sit in one clock group (same channel), so cut the data path explicitly
+set_false_path -from [get_registers {*rxpz_hold*}]

@@ -3,7 +3,7 @@ module tb_one;   // one frame through tx_mac -> pcs_tx -> lanes -> align -> rx_m
     reg clk = 0; always #2.482 clk = ~clk;
     reg sv = 0, ssop = 0, seop = 0; reg [5:0] slb = 32; reg [255:0] sd = 0; wire srdy;
     wire gv; wire [263:0] gd; wire gpop;
-    tx_mac tx (.clk(clk), .iv(sv), .isop(ssop), .ieop(seop), .ierr(1'b0), .ilb(slb), .id(sd), .irdy(srdy), .pause_req(1'b0), .pause_quanta(16'd0), .src_mac(48'h02CA7A000001),
+    tx_mac tx (.clk(clk), .iv(sv), .isop(ssop), .ieop(seop), .ierr(1'b0), .ilb(slb), .id(sd), .irdy(srdy), .pause_req(1'b0), .pause_quanta(16'd0), .hold_req(1'b0), .hold_quanta(16'd0), .quantum_cycles(4'd2), .src_mac(48'h02CA7A000001),
                .gv(gv), .gd(gd), .gpop(gpop), .clr(1'b0), .n_frames(), .n_pause());
     wire [63:0] a0, a1, a2, a3;
     pcs_tx p (.clk(clk), .no_am(1'b0), .txinv(4'b0), .src_valid(gv), .src_data(gd), .src_pop(gpop), .txd0(a0), .txd1(a1), .txd2(a2), .txd3(a3), .n_groups());
@@ -16,7 +16,7 @@ module tb_one;   // one frame through tx_mac -> pcs_tx -> lanes -> align -> rx_m
     wire agv; wire [263:0] agd; wire aal;
     pcs_rx_align al (.clk(clk), .lclk({4{clk}}), .lval(av), .lblk(ablk), .lam(aam), .lamlane(aml), .llock(alk), .clr(1'b0), .gvalid(agv), .gdata(agd), .aligned(aal), .lanemap(), .n_align_loss(), .n_amgroups());
     wire fv, fsop, feop, ferr; wire [5:0] flb; wire [255:0] fd; wire [31:0] nf, ncrc, nctrl, nshort;
-    rx_mac rx (.clk(clk), .gvalid(agv), .gdata(agd), .clr(1'b0), .fv(fv), .fd(fd), .fsop(fsop), .feop(feop), .ferr(ferr), .flb(flb), .n_frames(nf), .n_crc_err(ncrc), .n_ctrl(nctrl), .n_short(nshort));
+    rx_mac rx (.clk(clk), .gvalid(agv), .gdata(agd), .clr(1'b0), .fv(fv), .fd(fd), .fsop(fsop), .feop(feop), .ferr(ferr), .flb(flb), .n_frames(nf), .n_crc_err(ncrc), .n_ctrl(nctrl), .n_short(nshort), .pz_valid(), .pz_quanta());
     function [31:0] crc_byte; input [31:0] c; input [7:0] b; integer j; begin crc_byte = c ^ {24'd0, b}; for (j = 0; j < 8; j = j + 1) crc_byte = (crc_byte >> 1) ^ (crc_byte[0] ? 32'hEDB88320 : 32'd0); end endfunction
     integer L, m, pos, w; reg [31:0] c; reg [7:0] fb [0:2047];
     task send_frame; input integer len; begin

@@ -14,7 +14,9 @@ module rx_mac (
     output reg  [255:0] fd = 256'd0,
     output reg          fsop = 1'b0, feop = 1'b0, ferr = 1'b0,
     output reg  [5:0]   flb = 6'd0,
-    output wire [31:0]  n_frames, n_crc_err, n_ctrl, n_short
+    output wire [31:0]  n_frames, n_crc_err, n_ctrl, n_short,
+    output reg          pz_valid = 1'b0,            // a PAUSE frame (opcode 1) was received: pulse
+    output reg  [15:0]  pz_quanta = 16'd0
 );
     function is_s; input [65:0] b; is_s = (b[65:64] == 2'b10) && (b[7:0] == 8'h78); endfunction
     function [3:0] t_len; input [65:0] b; reg [7:0] t;   // 0..7 data bytes, 8 = not a T block
@@ -144,6 +146,8 @@ module rx_mac (
     always @(posedge clk) begin
         sync_clr <= {sync_clr[1:0], clr};
         fv <= 1'b0; fsop <= 1'b0; feop <= 1'b0; ferr <= 1'b0;
+        pz_valid <= 1'b0;
+        if (d2v && d2sop && is_ctrl && (d2d[8*14 +: 16] == 16'h0100)) begin pz_valid <= 1'b1; pz_quanta <= {d2d[8*16 +: 8], d2d[8*17 +: 8]}; end
         if (d2v) begin
             if (d2sop) skip <= is_ctrl;
             if (!(d2sop ? is_ctrl : skip)) begin
@@ -230,6 +234,9 @@ module tx_mac (
     output wire         irdy,
     input  wire         pause_req,                  // pulse: send one PAUSE frame with pause_quanta
     input  wire [15:0]  pause_quanta,
+    input  wire         hold_req,                   // pulse: link partner asked us to pause for hold_quanta (512 bit times each)
+    input  wire [15:0]  hold_quanta,
+    input  wire [3:0]   quantum_cycles,             // tx clock cycles per pause quantum (2 for 4 x 12.89 or 4 x 10.3125 at 64 bit/cycle/lane)
     input  wire [47:0]  src_mac,
     output reg          gv = 1'b0,
     output reg  [263:0] gd = 264'd0,
@@ -264,13 +271,25 @@ module tx_mac (
     reg          inframe = 1'b0;                     // between sop and eop of the main input
     wire         adv;                                // pipeline advance (builder can take a word)
     wire         take_pz = pz_act;
-    wire         s_v   = take_pz ? 1'b1 : iv;
+    // pause timer: no new frame of the main stream is started while it runs (our own PAUSE frames still go out)
+    reg  [15:0]  hold_q = 16'd0;
+    reg  [3:0]   hold_sub = 4'd0;
+    wire         holding = (hold_q != 16'd0);
+    always @(posedge clk) begin
+        if (hold_req) begin hold_q <= hold_quanta; hold_sub <= 4'd0; end
+        else if (holding) begin
+            if (hold_sub + 4'd1 >= quantum_cycles) begin hold_sub <= 4'd0; hold_q <= hold_q - 16'd1; end
+            else hold_sub <= hold_sub + 4'd1;
+        end
+    end
+    wire         blocked = holding && !inframe && !take_pz;   // between frames while paused
+    wire         s_v   = take_pz ? 1'b1 : (iv && !blocked);
     wire         s_sop = take_pz ? (pz_idx == 1'b0) : isop;
     wire         s_eop = take_pz ? (pz_idx == 1'b1) : ieop;
     wire         s_err = take_pz ? 1'b0 : ierr;
-    wire [5:0]   s_lb  = take_pz ? 6'd28 : ilb;
+    wire [5:0]   s_lb  = take_pz ? (pz_idx ? 6'd28 : 6'd32) : ilb;
     wire [255:0] s_d   = take_pz ? (pz_idx ? pz_frame[511:256] : pz_frame[255:0]) : id;
-    assign irdy = adv && !take_pz;
+    assign irdy = adv && !take_pz && !blocked;
     always @(posedge clk) begin
         if (pause_req) begin pz_pend <= 1'b1; pz_q <= pause_quanta; end
         if (adv && s_v) begin
@@ -279,15 +298,18 @@ module tx_mac (
         end
         if (pz_pend && !pz_act && !inframe && !(adv && iv && !ieop)) begin pz_act <= 1'b1; pz_pend <= 1'b0; end
     end
-    // stage 1: register word, CRC full
+    // stage 0: register the (muxed) input word - the FIFO RAM output must not feed the CRC network directly
+    reg          v0 = 1'b0, sop0 = 1'b0, eop0 = 1'b0, err0 = 1'b0; reg [5:0] lb0 = 6'd32; reg [255:0] d0 = 256'd0;
+    always @(posedge clk) if (adv) begin v0 <= s_v; sop0 <= s_sop; eop0 <= s_eop; err0 <= s_err; lb0 <= s_lb; d0 <= s_d; end
+    // stage 1: CRC full
     reg          v1 = 1'b0, sop1 = 1'b0, eop1 = 1'b0, err1 = 1'b0; reg [5:0] lb1 = 6'd32; reg [255:0] d1 = 256'd0;
     reg  [31:0]  crc = 32'hFFFF_FFFF;
     wire [31:0]  crc_full;
-    crc32_256 u_crc (.crc_in(s_sop ? 32'hFFFF_FFFF : crc), .data(s_d), .nbytes(s_eop ? s_lb : 6'd32), .crc_full(crc_full));
+    crc32_256 u_crc (.crc_in(sop0 ? 32'hFFFF_FFFF : crc), .data(d0), .nbytes(eop0 ? lb0 : 6'd32), .crc_full(crc_full));
     reg  [31:0]  cf1 = 32'd0;
     always @(posedge clk) if (adv) begin
-        v1 <= s_v; sop1 <= s_sop; eop1 <= s_eop; err1 <= s_err; lb1 <= s_lb; d1 <= s_d; cf1 <= crc_full;
-        if (s_v) crc <= crc_full;
+        v1 <= v0; sop1 <= sop0; eop1 <= eop0; err1 <= err0; lb1 <= lb0; d1 <= d0; cf1 <= crc_full;
+        if (v0) crc <= crc_full;
     end
     // stage 2: FCS
     wire [31:0]  crc_out;
@@ -310,9 +332,9 @@ module tx_mac (
     integer      b;
     always_comb begin
         ext = {32'd0, d2};
-        for (b = 0; b < 36; b = b + 1) begin
-            if (b >= lb2 && b < lb2 + 4) ext[8*b +: 8] = fcs2[8*(b - lb2) +: 8];
-            else if (b >= lb2) ext[8*b +: 8] = 8'd0;
+        for (b = 0; b < 36; b = b + 1) begin                      // FCS only after the last payload byte of the final word
+            if (eop2 && b >= lb2 && b < lb2 + 4) ext[8*b +: 8] = fcs2[8*(b - lb2) +: 8];
+            else if (eop2 && b >= lb2) ext[8*b +: 8] = 8'd0;
         end
         tb = eop2 ? lb2 + 6'd4 : 6'd32;
     end

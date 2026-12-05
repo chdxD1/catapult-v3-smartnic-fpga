@@ -34,7 +34,7 @@ def status(b, s):
         am = rd("am", i); lid = am >> 28
         print(f"  lane {i}: rx_clkout {rd('freq', i) / 1e6:8.3f} MHz (want {RATE[s]})  markers {am & 0xFFFFFFF:9d} (last id {lid if lid < 4 else '-'})"
               f"  bad headers {rd('bad', i):10d}  blocks {rd('blk', i):12d}")
-    print(f"  rx_mac: frames {rd('rxf')}  crc errors {rd('rxcrc')}  pause/ctrl dropped {rd('rxctrl')}  runts {rd('rxshort')}   pause gen {'OFF' if ctl >> 23 & 1 else 'on'}")
+    print(f"  rx_mac: frames {rd('rxf')}  crc errors {rd('rxcrc')}  pause/ctrl dropped {rd('rxctrl')}  runts {rd('rxshort')}   pause gen {'on' if ctl >> 23 & 1 else 'off'}")
     print(f"  fifo (fed by this RX): in {rd('fin')}  drops {rd('fdrop')}  level {rd('flvl')} words  out {rd('fout')}   |   this TX: frames {rd('txf')}  pause frames {rd('txpz')}  groups {rd('txg')}")
 
 def main():
@@ -58,7 +58,7 @@ def main():
         if a.rxinv is not None: ctl = (ctl & ~(0xF << 28)) | ((a.rxinv & 0xF) << 28)
         if a.txinv is not None: ctl = (ctl & ~0xF) | (a.txinv & 0xF)
         if a.no_am is not None: ctl = (ctl & ~(1 << 16)) | (a.no_am << 16)
-        if a.pause is not None: ctl = (ctl & ~(1 << 23)) | ((1 - a.pause) << 23)
+        if a.pause is not None: ctl = (ctl & ~(1 << 23)) | (a.pause << 23)
         if a.clear: ctl ^= 1 << 17
         b.wr(base + REG["lctl"], ctl)
         if a.xreset:

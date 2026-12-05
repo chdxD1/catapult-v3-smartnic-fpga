@@ -14,7 +14,7 @@
 #     +0x140 rx_mac frames, +0x150 rx CRC errors, +0x160 rx MAC-control frames dropped, +0x170 rx runts,
 #     +0x180 FIFO (fed by this RX) frames in, +0x190 FIFO drops, +0x1A0 FIFO level (words), +0x1B0 FIFO frames out,
 #     +0x1C0 tx_mac frames sent, +0x1D0 PAUSE frames sent, +0x1E0 groups sent by this side's pcs_tx
-#            lctl[23] = disable PAUSE generation
+#            lctl[23] = enable PAUSE generation (off after reset)
 #   capture RAMs (1024 x 128 bit per lane): side N lanes at 0x10000 + n*0x4000, side Q at 0x20000 + n*0x4000
 package require -exact qsys 25.1
 create_system bitw_sys

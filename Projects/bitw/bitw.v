@@ -93,8 +93,8 @@ module bitw (
     wire         ov [0:1], osop [0:1], oeop [0:1], oerr [0:1], ordy [0:1];   // input of side s's tx_mac (from the other side's FIFO)
     wire [5:0]   olb [0:1];
     wire [255:0] od [0:1];
-    wire         pz_req [0:1];
-    wire [15:0]  pz_q [0:1];
+    wire         pz_req [0:1], hold_req [0:1], rxpz_v [0:1];
+    wire [15:0]  pz_q [0:1], hold_q [0:1], rxpz_q [0:1];
 
     genvar s, i;
     generate for (s = 0; s < 2; s = s + 1) begin : side
@@ -107,6 +107,7 @@ module bitw (
                    .txd0(txd[s][0]), .txd1(txd[s][1]), .txd2(txd[s][2]), .txd3(txd[s][3]), .n_groups(n_txg[s]));
         tx_mac txm (.clk(txclk[s][0]), .iv(ov[s]), .isop(osop[s]), .ieop(oeop[s]), .ierr(oerr[s]), .ilb(olb[s]), .id(od[s]), .irdy(ordy[s]),
                     .pause_req(pz_req[s]), .pause_quanta(pz_q[s]), .src_mac(48'h02CA7A000000 | (s + 1)),
+                    .hold_req(hold_req[s]), .hold_quanta(hold_q[s]), .quantum_cycles(4'd2),
                     .gv(sv[s]), .gd(sd[s]), .gpop(sp[s]), .clr(lctl[s][17]), .n_frames(tx_f[s]), .n_pause(tx_pz[s]));
         // RX lanes + capture
         wire [3:0]   lval, lam, llock;
@@ -153,12 +154,20 @@ module bitw (
                          .gvalid(gv[s]), .gdata(gd[s]), .aligned(aligned[s]), .lanemap(lanemap[s]), .n_align_loss(n_loss[s]), .n_amgroups(n_amg[s]));
         // this side's RX groups -> frames -> FIFO -> the other side's tx_mac
         rx_mac rxm (.clk(rxclk[s][0]), .gvalid(gv[s]), .gdata(gd[s]), .clr(lctl[s][17]), .fv(fv[s]), .fd(fd[s]), .fsop(fsop[s]), .feop(feop[s]), .ferr(ferr[s]), .flb(flb[s]),
-                    .n_frames(rx_f[s]), .n_crc_err(rx_crc[s]), .n_ctrl(rx_ctrl[s]), .n_short(rx_short[s]));
+                    .n_frames(rx_f[s]), .n_crc_err(rx_crc[s]), .n_ctrl(rx_ctrl[s]), .n_short(rx_short[s]), .pz_valid(rxpz_v[s]), .pz_quanta(rxpz_q[s]));
+        // received PAUSE (rx clock) -> this side's transmitter (tx clock): toggle + quanta register
+        reg         rxpz_tog = 1'b0;
+        reg  [15:0] rxpz_hold = 16'd0;
+        always @(posedge rxclk[s][0]) if (rxpz_v[s]) begin rxpz_tog <= ~rxpz_tog; rxpz_hold <= rxpz_q[s]; end
+        reg  [2:0]  sync_pz = 3'b000;
+        always @(posedge txclk[s][0]) sync_pz <= {sync_pz[1:0], rxpz_tog};
+        assign hold_req[s] = sync_pz[1] ^ sync_pz[2];
+        assign hold_q[s]   = rxpz_hold;                           // stable long before the toggle arrives
         fw_fifo ff (.wclk(rxclk[s][0]), .wclr(lctl[s][17]), .iv(fv[s]), .isop(fsop[s]), .ieop(feop[s]), .ierr(ferr[s]), .ilb(flb[s]), .id(fd[s]),
                     .n_in(f_in[s]), .n_drop(f_drop[s]), .n_level(f_lvl[s]),
                     .rclk(txclk[1 - s][0]), .rclr(lctl[1 - s][17]), .ov(ov[1 - s]), .osop(osop[1 - s]), .oeop(oeop[1 - s]), .oerr(oerr[1 - s]), .olb(olb[1 - s]), .od(od[1 - s]),
                     .ordy(ordy[1 - s]), .n_out(f_out[s]));
-        // PAUSE towards this side's link partner when the FIFO it feeds runs full (lctl[23] disables)
+        // PAUSE towards this side's link partner when the FIFO it feeds runs full (lctl[23] enables; off by default)
         reg         lvl_hi = 1'b0, lvl_lo = 1'b1;                 // rxclk domain
         always @(posedge rxclk[s][0]) begin lvl_hi <= (f_lvl[s] > 32'd4096); lvl_lo <= (f_lvl[s] < 32'd2048); end
         reg  [1:0]  sync_hi = 2'b00, sync_lo = 2'b11;             // -> txclk domain
@@ -169,7 +178,7 @@ module bitw (
             sync_hi <= {sync_hi[0], lvl_hi}; sync_lo <= {sync_lo[0], lvl_lo};
             req <= 1'b0;
             ptimer <= ptimer + 16'd1;
-            if (lctl[s][23]) xoff <= 1'b0;
+            if (!lctl[s][23]) xoff <= 1'b0;
             else if (sync_hi[1] && (!xoff || ptimer == 16'd0)) begin req <= 1'b1; quanta <= 16'hFFFF; xoff <= 1'b1; end
             else if (xoff && sync_lo[1]) begin req <= 1'b1; quanta <= 16'd0; xoff <= 1'b0; end
         end

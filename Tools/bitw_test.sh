@@ -5,7 +5,10 @@
 set -euo pipefail
 NIC=${NIC:-enp1s0np0}; NS=far
 # the CX-3 port name follows its PCI slot (enp5s0 in PCIEX1_3, enp4s0 in PCIEX16_2): take the first mlx4_en interface
-CX3=${CX3:-$(for d in /sys/class/net/*; do [ "$(basename $(readlink -f $d/device/driver 2>/dev/null) 2>/dev/null)" = mlx4_core ] && { basename $d; break; }; done)}
+# (the first port only: the second port of the dual-port card is named *d1 and has no cable)
+detect_cx3() { local d n drv; for d in /sys/class/net/*; do n=${d##*/}; case $n in *d1) continue;; esac; drv=$(readlink -f "$d/device/driver" 2>/dev/null || true); [ "${drv##*/}" = mlx4_core ] && { echo "$n"; return 0; }; done; return 0; }
+CX3=${CX3:-$(detect_cx3)}
+[ -n "$CX3" ] || { echo "no ConnectX-3 port found (set CX3=...)" >&2; exit 1; }
 case "${1:-status}" in
   setup)
     sudo ip netns del $NS 2>/dev/null || true
