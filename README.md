@@ -6,7 +6,7 @@ We work with the PCI Express variant, codename `Longs Peak` (Arria 10 GX, Connec
 What this means in practice:
 - the FPGA is a PCIe endpoint for control only (no DMA engine); the ConnectX-4 Lx stays the host-facing NIC, so VFs, offloads and the kernel's network stack come for free
 - the FPGA sits between the NIC's Ethernet lanes and the QSFP port and forwards frames in both directions
-- on top of that transparent relay we want to add a VLAN-aware forwarding plane: packet classification, a lookup table for routes/MACs, policy and mirroring rules, and a punt path to the host for everything the FPGA does not handle itself
+- the target is a **VXLAN EVPN** leaf in the FPGA: the fabric side is the underlay port, the host side carries workload VLANs mapped to VNIs, FRR in a container does BGP EVPN over a punt/inject channel, and the FPGA data plane does classification, MAC/IP lookups, VXLAN encapsulation and decapsulation, policy and mirroring rules
 
 ## What works
 | piece | project | notes |
@@ -21,6 +21,7 @@ What this means in practice:
 | NIC lanes: the same soft PCS at 12.890625 Gb/s | `qsfp40am` revision `nic40am` | **the ConnectX-4 Lx links up at 50GbE** (`enp…` carrier, frames decoded) |
 | Bump-in-the-wire with MAC layer | `bitw` | both PCS back to back, frames reassembled into 256-bit words (`mac40.v`): FCS checked on receive and regenerated on transmit, store-and-forward FIFO, PAUSE terminated per link, honoured (the link's transmitter stalls) and generated from the FIFO level. host ↔ NIC ↔ FPGA ↔ QSFP ↔ second NIC is a transparent L2 wire: ping ~40 µs, 24 Gb/s TCP each way (limited by the second NIC's PCIe slot), zero drops and zero CRC errors with flow control end to end; simulated end to end in `bitw/sim` before every build |
 | VLAN forwarding table | `bitw` (`vlan.v`) | per side a host-written 4096-entry table keyed by the frame's VLAN id (0 = untagged): pass, drop, rewrite, push or pop a tag; frames shorter than 60 bytes after a pop are padded. Verified with VLAN subinterfaces on both NICs (`Tools/vlan_test.sh`) |
+| Punt / inject channel | `bitw` (`classify.v`) | a gateway MAC and a control VLAN: frames to the gateway MAC, broadcasts and punt-all VLANs get the control tag pushed and are hairpinned to the host NIC (control VF); frames arriving on the control VLAN get it popped and go to the workload VLANs (inner tag) or to the fabric (no inner tag). A gateway in a namespace behind the control VLAN answers ARP and ICMP from a workload VLAN and from the fabric side; 17 Gb/s TCP through either punt path |
 
 ## Findings that are not in the reference repo
 - **The NIC side is Mellanox 50GBASE-KR4 = 40GBASE-R at 12.890625 Gb/s per lane.** `mstconfig` names the firmware "Longs Peak - ConnectX-4 Lx EN 50GE (4X12.89) 1P to FPGA"; it offers only that mode (`PTYS` bit 19), forced, no FEC, no auto-negotiation, no link training. The 40GBASE-R PCS (64b/66b, one scrambler over the four lanes, Clause 82 markers every 16384 blocks) at 12.89 Gb/s makes the NIC declare link up.
@@ -45,8 +46,9 @@ The ConnectX-4 Lx's PCIe x8 leaves the card on the OCuLink connector, which is t
 Quartus Prime Standard 25.1 (the Arria 10 GX 1150 needs a licence). `Tools/build.sh <project> [revision]` regenerates the Platform Designer system from the `.tcl` when it changed and compiles; `Tools/program.sh <sof>` converts to SVF, removes the PCIe device, loads over JTAG with the system OpenOCD and rescans the bus. The designs contain an internal power-on reset for the PCIe hard IP, so no reboot is needed between loads. Compile times are 6 to 25 minutes depending on the project.
 
 ## TODO
-- context map (VLAN → VRF / L2 domain) and per-context handling on top of the VLAN table
-- punt channel to a control VF with a double VLAN tag, so a container with FRR can answer ARP/ND and run BGP while the FPGA forwards
+- VXLAN encapsulation/decapsulation on the fabric side (VNI from the VLAN context, VTEP from the lookup), BUM by ingress replication
+- MAC and IP tables fed by FRR's EVPN routes (netlink/FPM backend), MAC learning for injected frames
+- real control VF (SR-IOV) instead of the PF subinterfaces used in the tests
 - one lookup table for IP longest-prefix and MAC matches, next-hop table, policy routing and mirroring rules
 - VXLAN encapsulation towards the QSFP side
 - second PCIe interface and the DDR4 channels

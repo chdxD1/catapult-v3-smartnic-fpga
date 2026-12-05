@@ -37,20 +37,24 @@ case "$1" in
     clean
     sudo ip netns del gw 2>/dev/null || true
     sudo ip netns add gw
+    sudo ip link set $NIC mtu 1504                                                      # room for the second tag (QinQ)
     sudo ip link add link $NIC name ctl type vlan id 4000; sudo ip link set ctl netns gw
+    sudo ip netns exec gw ip link set ctl mtu 1500
     sudo ip netns exec gw ip link set ctl address 02:ca:7a:00:00:10
     sudo ip netns exec gw ip link set lo up; sudo ip netns exec gw ip link set ctl up
     sudo ip netns exec gw ip addr add 192.168.90.1/24 dev ctl                          # underlay side of the gateway
     sudo ip netns exec gw ip link add link ctl name ctl.100 type vlan id 100
     sudo ip netns exec gw ip link set ctl.100 up; sudo ip netns exec gw ip addr add 192.168.81.1/24 dev ctl.100   # gateway of VLAN 100
-    hostvlan 100 81; sudo ip addr del 192.168.81.1/24 dev v100; sudo ip addr add 192.168.81.10/24 dev v100       # workload
+    hostvlan 100 81; sudo ip addr del 192.168.81.1/24 dev v100; sudo ip addr add 192.168.81.10/24 dev v100; sudo ip link set v100 mtu 1500   # workload
     sudo ip netns exec $NS ip addr add 192.168.90.2/24 dev $CX3                           # far side = underlay neighbour
     sudo $B --gw-mac 02:ca:7a:00:00:10 --ctl 4000 0 --punt 1 >/dev/null; sleep 1
-    echo "--- workload (v100) -> gateway 192.168.81.1 via punt/inject hairpin"; pingit 81
+    echo "--- workload (v100) -> gateway 192.168.81.1 via punt/inject hairpin"; ping -c 4 -i 0.2 -W 1 -I v100 192.168.81.1 >/dev/null 2>&1 && echo "ping 192.168.81.1 from v100: OK" || echo "ping 192.168.81.1 from v100: FAIL"; ip neigh show dev v100
     echo "--- far (underlay) -> gateway 192.168.90.1 via punt from Q, inject to Q"; farping 90
     echo "--- gateway namespace view"; sudo ip netns exec gw ip -br addr | grep -E "ctl"; sudo ip netns exec gw ip neigh
+    echo "--- TCP workload -> gateway through the hairpin"; (sudo ip netns exec gw iperf3 -s -1 >/dev/null 2>&1 &); sleep 1; iperf3 -c 192.168.81.1 -B 192.168.81.10 -t 3 2>&1 | grep -E "receiver"
+    echo "--- TCP far (underlay) -> gateway"; (sudo ip netns exec gw iperf3 -s -1 >/dev/null 2>&1 &); sleep 1; sudo ip netns exec $NS iperf3 -c 192.168.90.1 -t 3 2>&1 | grep -E "receiver"
     sudo $B --punt 0 >/dev/null ;;
-  clean)     clean; sudo ip netns del gw 2>/dev/null || true ;;
+  clean)     clean; sudo ip netns del gw 2>/dev/null || true; sudo ip link set $NIC mtu 1500 ;;
   *) echo "usage: $0 tagged|drop|swap|popush|untagdrop|punt|clean" ;;
 esac
 sudo $B 2>/dev/null | grep -E "^side|vlan table|classify|^gateway" | cut -c1-140
