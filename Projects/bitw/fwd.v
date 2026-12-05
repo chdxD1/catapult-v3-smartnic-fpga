@@ -1,0 +1,339 @@
+// Forwarding engine of one side (SIDE_N = frames from the NIC: workloads + control VF; else frames from the fabric).
+// The frame stream is delayed by DLY cycles while a fixed-latency lookup pipeline (VNI -> VLAN -> MAC/route -> next
+// hop -> VTEP) produces a per-frame descriptor for the frame editor on the transmit side. Destinations: x = the other
+// side, h = back towards this side's own link partner (hairpin; NIC side only). en_* are valid from the delayed sop,
+// desc_* (with the frame length) with the delayed eop - exactly what fw_fifo samples.
+//
+// Rules (fwd_en; otherwise everything passes across unchanged):
+//  NIC side   control-VLAN frame (inject): pop the tag; inner tag -> h (workload VLAN), none -> x (underlay)
+//             VLAN entry missing -> drop;  punt_all -> punt (push control tag, h)
+//             dst = gateway MAC: IPv4 with routing enabled and not to the SVI address and TTL > 1 -> route in the VLAN's VRF
+//               (next hop local -> h act 7; remote -> x act 8 into the L3VNI; punt/miss -> punt); everything else -> punt
+//             broadcast/multicast -> VXLAN flood to the VLAN's flood VTEP (x) + punt copy (h)
+//             unicast: MAC hit remote -> x act 5 (L2VNI); hit local -> h pass; miss -> flood VTEP
+//  Fabric     IPv4 to my VTEP IP, UDP 4789: VNI miss -> drop
+//             L2VNI: inner dst = gateway MAC -> route (local next hop -> x act 7 on the decapsulated frame, else punt
+//               act 9 = decap + control tag + VLAN tag); otherwise deliver to the VLAN (x act 6; a remote MAC hit is dropped)
+//             L3VNI: route in the VNI's VRF: local -> x act 7; else punt act 9 with the VRF's... (no VLAN: act 3 raw punt)
+//             anything else from the fabric (ARP, IPv6, BGP, ICMP, LLDP, ...) -> punt raw (x act 3)
+module fwd #(parameter SIDE_N = 1, DLY = 28) (
+    input  wire         clk, clr,
+    input  wire         fwd_en, punt_en,
+    input  wire [47:0]  gw_mac,
+    input  wire [31:0]  my_ip,
+    input  wire [11:0]  ctl_vid,
+    input  wire [2:0]   ctl_pcp,
+    // table writes (this clock domain)
+    input  wire         tw_we,
+    input  wire [3:0]   tw_sel,
+    input  wire [15:0]  tw_addr,
+    input  wire [127:0] tw_data,
+    // frame in
+    input  wire         iv, isop, ieop, ierr,
+    input  wire [5:0]   ilb,
+    input  wire [255:0] id,
+    // delayed frame out + destinations
+    output wire         ov, osop, oeop, oerr,
+    output wire [5:0]   olb,
+    output wire [255:0] od,
+    output wire         en_x, en_h,
+    output wire [185:0] desc_x, desc_h,
+    output wire [31:0]  n_punt, n_inject, n_flood, n_l2, n_l3, n_drop, n_dcp, n_miss, dbg
+);
+    `include "hash32.v"
+    // ---------------- capture of the first three words and launch ----------------
+    reg [255:0] w0 = 0, w1 = 0;
+    reg [15:0]  widx = 16'd0;
+    reg         inframe = 1'b0;
+    wire        launch = iv && ((inframe && widx == 16'd2) || (ieop && (isop || widx == 16'd1)));
+    // words 0..2 of the frame at launch (missing words read as zero)
+    wire [767:0] Fx = isop ? {512'd0, id} : (widx == 16'd1 ? {256'd0, id, w0} : {id, w1, w0});
+    always @(posedge clk) if (iv) begin
+        if (isop) begin w0 <= id; widx <= 16'd1; inframe <= !ieop; end
+        else begin if (widx == 16'd1) w1 <= id; widx <= widx + 16'd1; if (ieop) inframe <= 1'b0; end
+    end
+    // field extraction (wire byte order)
+    wire [47:0] dmac  = {Fx[7:0], Fx[15:8], Fx[23:16], Fx[31:24], Fx[39:32], Fx[47:40]};
+    wire        bcast = Fx[0];
+    wire        tag0  = (Fx[8*12 +: 16] == 16'h0081);
+    wire [11:0] vid0  = {Fx[8*14 +: 4], Fx[8*15 +: 8]};
+    wire [2:0]  pcp0  = Fx[8*14+5 +: 3];
+    wire [15:0] etype = tag0 ? {Fx[8*16 +: 8], Fx[8*17 +: 8]} : {Fx[8*12 +: 8], Fx[8*13 +: 8]};
+    wire        inner_tag = (Fx[8*16 +: 16] == 16'h0081);
+    wire [7:0]  l3 = tag0 ? 8'd18 : 8'd14;
+    wire        is_ip4 = (etype == 16'h0800) && (Fx[8*l3 + 4 +: 4] == 4'd4);
+    wire        is_arp = (etype == 16'h0806);
+    wire [7:0]  ttl    = Fx[8*(l3 + 8) +: 8];
+    wire [7:0]  proto  = Fx[8*(l3 + 9) +: 8];
+    wire [31:0] dip    = {Fx[8*(l3+16) +: 8], Fx[8*(l3+17) +: 8], Fx[8*(l3+18) +: 8], Fx[8*(l3+19) +: 8]};
+    wire [15:0] dport  = {Fx[8*(l3+22) +: 8], Fx[8*(l3+23) +: 8]};
+    wire        is_vx  = is_ip4 && !tag0 && (proto == 8'd17) && (dport == 16'd4789) && (dip == my_ip);
+    wire [23:0] vni    = {Fx[8*46 +: 8], Fx[8*47 +: 8], Fx[8*48 +: 8]};
+    wire [47:0] i_dmac = {Fx[8*50 +: 8], Fx[8*51 +: 8], Fx[8*52 +: 8], Fx[8*53 +: 8], Fx[8*54 +: 8], Fx[8*55 +: 8]};
+    wire        i_bcast = Fx[8*50];
+    wire [15:0] i_etype = {Fx[8*62 +: 8], Fx[8*63 +: 8]};
+    wire        i_is_ip4 = (i_etype == 16'h0800) && (Fx[8*64 + 4 +: 4] == 4'd4);
+    wire [7:0]  i_ttl  = Fx[8*72 +: 8];
+    wire [31:0] i_dip  = {Fx[8*80 +: 8], Fx[8*81 +: 8], Fx[8*82 +: 8], Fx[8*83 +: 8]};
+    wire        is_ctl = tag0 && (vid0 == ctl_vid);
+    // context carried to the decision stage
+    localparam CW = 1+1+12+3+1+1+8+32+1+1+1+24+48+1+1+8+32+48;
+    wire [CW-1:0] ctx_in = {bcast, tag0, vid0, pcp0, is_ip4, is_arp, ttl, dip, inner_tag, is_ctl, is_vx, vni, i_dmac, i_bcast, i_is_ip4, i_ttl, i_dip, dmac};
+    // ---------------- table RAMs ----------------
+    wire we_vlan = tw_we && tw_sel == 4'd0, we_mac0 = tw_we && tw_sel == 4'd1, we_mac1 = tw_we && tw_sel == 4'd2;
+    wire we_vni0 = tw_we && tw_sel == 4'd3, we_vni1 = tw_we && tw_sel == 4'd4, we_vtep = tw_we && tw_sel == 4'd5;
+    wire we_rt = tw_we && tw_sel == 4'd6, we_def = tw_we && tw_sel == 4'd7, we_nh = tw_we && tw_sel == 4'd8;
+    // ---------------- pipeline ----------------
+    // P0 launch registered | P1 VNI address | P2 VNI q + compare | P3 VNI result -> VLAN address | P4 VLAN address reg | P5 q
+    // P6 VLAN entry E, keys -> hashes | P7 MAC/route addresses | P8 q + compares | P9 results | P10 longest match -> NH address
+    // P11 NH address reg | P12 NH q | P13 NH entry, VTEP select | P14 VTEP address reg | P15 q | P16 VTEP entry, decision -> FIFO
+    localparam NP = 16;
+    reg           pv [0:NP];
+    reg [CW-1:0]  pc [0:NP];
+    integer k;
+    initial for (k = 0; k <= NP; k = k + 1) begin pv[k] = 1'b0; pc[k] = {CW{1'b0}}; end
+    always @(posedge clk) begin
+        pv[0] <= launch; pc[0] <= ctx_in;
+        for (k = 1; k <= NP; k = k + 1) begin pv[k] <= pv[k-1]; pc[k] <= pc[k-1]; end
+    end
+    // context field accessors
+    `define C_BCAST(c)  c[CW-1]
+    `define C_TAG0(c)   c[CW-2]
+    `define C_VID0(c)   c[CW-14 +: 12]
+    `define C_PCP0(c)   c[CW-17 +: 3]
+    `define C_IP4(c)    c[CW-18]
+    `define C_ARP(c)    c[CW-19]
+    `define C_TTL(c)    c[CW-27 +: 8]
+    `define C_DIP(c)    c[CW-59 +: 32]
+    `define C_INTAG(c)  c[CW-60]
+    `define C_CTL(c)    c[CW-61]
+    `define C_VX(c)     c[CW-62]
+    `define C_VNI(c)    c[CW-86 +: 24]
+    `define C_IDMAC(c)  c[CW-134 +: 48]
+    `define C_IBCAST(c) c[CW-135]
+    `define C_IIP4(c)   c[CW-136]
+    `define C_ITTL(c)   c[CW-144 +: 8]
+    `define C_IDIP(c)   c[CW-176 +: 32]
+    `define C_DMAC(c)   c[47:0]
+    // --- VNI (fabric side only; 2 ways x 512 x 48: [23:0] vni, [24] valid, [25] l3, [39:28] vid, [47:40] vrf) ---
+    wire [31:0] h_vni = crc32_4b({8'd0, `C_VNI(pc[0])});
+    reg  [8:0]  a_vni0 = 0, a_vni1 = 0;
+    wire [47:0] q_vni0, q_vni1;
+    always @(posedge clk) begin a_vni0 <= h_vni[8:0]; a_vni1 <= h_vni[24:16]; end
+    sdp_ram #(48, 9) r_vni0 (.clk(clk), .we(we_vni0), .waddr(tw_addr[8:0]), .wdata(tw_data[47:0]), .raddr(a_vni0), .q(q_vni0));
+    sdp_ram #(48, 9) r_vni1 (.clk(clk), .we(we_vni1), .waddr(tw_addr[8:0]), .wdata(tw_data[47:0]), .raddr(a_vni1), .q(q_vni1));
+    wire hit_vni0 = q_vni0[24] && (q_vni0[23:0] == `C_VNI(pc[2]));
+    wire hit_vni1 = q_vni1[24] && (q_vni1[23:0] == `C_VNI(pc[2]));
+    reg         vni_hit = 0, vni_l3 = 0; reg [11:0] vni_vid = 0; reg [7:0] vni_vrf = 0;      // P3
+    always @(posedge clk) begin
+        vni_hit <= SIDE_N[0] ? 1'b0 : (hit_vni0 || hit_vni1);
+        vni_l3  <= hit_vni0 ? q_vni0[25] : q_vni1[25];
+        vni_vid <= hit_vni0 ? q_vni0[39:28] : q_vni1[39:28];
+        vni_vrf <= hit_vni0 ? q_vni0[47:40] : q_vni1[47:40];
+    end
+    // pipeline copies of the VNI result (valid at P3) for the later stages: x_p[k] is the value at stage k (k >= 4)
+    reg         vni_hit_p [4:NP]; reg vni_l3_p [4:NP]; reg [11:0] vni_vid_p [4:NP]; reg [7:0] vni_vrf_p [4:NP];
+    initial for (k = 4; k <= NP; k = k + 1) begin vni_hit_p[k] = 0; vni_l3_p[k] = 0; vni_vid_p[k] = 0; vni_vrf_p[k] = 0; end
+    always @(posedge clk) begin
+        vni_hit_p[4] <= vni_hit; vni_l3_p[4] <= vni_l3; vni_vid_p[4] <= vni_vid; vni_vrf_p[4] <= vni_vrf;
+        for (k = 5; k <= NP; k = k + 1) begin vni_hit_p[k] <= vni_hit_p[k-1]; vni_l3_p[k] <= vni_l3_p[k-1]; vni_vid_p[k] <= vni_vid_p[k-1]; vni_vrf_p[k] <= vni_vrf_p[k-1]; end
+    end
+    // --- VLAN (4096 x 80: [0] valid [1] l3_en [2] punt_all [3] flood_v [15:8] flood_vtep [23:16] vrf [47:24] l2vni [79:48] svi_ip) ---
+    wire [11:0] bd3 = SIDE_N[0] ? `C_VID0(pc[3]) : vni_vid;
+    reg  [11:0] a_vlan = 0;
+    wire [79:0] q_vlan;
+    always @(posedge clk) a_vlan <= bd3;
+    sdp_ram #(80, 12) r_vlan (.clk(clk), .we(we_vlan), .waddr(tw_addr[11:0]), .wdata(tw_data[79:0]), .raddr(a_vlan), .q(q_vlan));
+    reg  [79:0] E = 0;                                                                           // P6
+    always @(posedge clk) E <= q_vlan;
+    reg  [79:0] E_p [7:NP];
+    initial for (k = 7; k <= NP; k = k + 1) E_p[k] = 0;
+    always @(posedge clk) begin E_p[7] <= E; for (k = 8; k <= NP; k = k + 1) E_p[k] <= E_p[k-1]; end
+    // --- keys at P6 ---
+    wire [11:0] bd5   = SIDE_N[0] ? `C_VID0(pc[6]) : vni_vid_p[6];
+    wire [7:0]  vrf5  = (!SIDE_N[0] && vni_l3_p[6]) ? vni_vrf_p[6] : E[23:16];
+    wire [47:0] kmac5 = SIDE_N[0] ? `C_DMAC(pc[6]) : `C_IDMAC(pc[6]);
+    wire [31:0] kip5  = SIDE_N[0] ? `C_DIP(pc[6]) : `C_IDIP(pc[6]);
+    // --- MAC (2 ways x 2048 x 92: [63:0] key = {mac, 4'b0, bd}, [64] valid, [65] remote, [79:72] vtep, [91:80] vid) ---
+    wire [63:0] kmac64 = {kmac5, 4'd0, bd5};
+    wire [31:0] h_mac = crc32_8b(kmac64);
+    reg  [10:0] a_mac0 = 0, a_mac1 = 0;
+    reg  [63:0] kmac_q7 = 0, kmac_q = 0;
+    wire [91:0] q_mac0, q_mac1;
+    always @(posedge clk) begin a_mac0 <= h_mac[10:0]; a_mac1 <= h_mac[26:16]; kmac_q7 <= kmac64; kmac_q <= kmac_q7; end
+    sdp_ram #(92, 11) r_mac0 (.clk(clk), .we(we_mac0), .waddr(tw_addr[10:0]), .wdata(tw_data[91:0]), .raddr(a_mac0), .q(q_mac0));
+    sdp_ram #(92, 11) r_mac1 (.clk(clk), .we(we_mac1), .waddr(tw_addr[10:0]), .wdata(tw_data[91:0]), .raddr(a_mac1), .q(q_mac1));
+    wire hit_mac0 = q_mac0[64] && (q_mac0[63:0] == kmac_q);
+    wire hit_mac1 = q_mac1[64] && (q_mac1[63:0] == kmac_q);
+    reg         mac_hit = 0, mac_rem = 0; reg [7:0] mac_vtep = 0; reg [11:0] mac_vid = 0;    // P9
+    always @(posedge clk) begin
+        mac_hit <= hit_mac0 || hit_mac1;
+        mac_rem <= hit_mac0 ? q_mac0[65] : q_mac1[65];
+        mac_vtep <= hit_mac0 ? q_mac0[79:72] : q_mac1[79:72];
+        mac_vid <= hit_mac0 ? q_mac0[91:80] : q_mac1[91:80];
+    end
+    reg mac_hit_p [10:NP]; reg mac_rem_p [10:NP]; reg [7:0] mac_vtep_p [10:NP]; reg [11:0] mac_vid_p [10:NP];
+    initial for (k = 10; k <= NP; k = k + 1) begin mac_hit_p[k] = 0; mac_rem_p[k] = 0; mac_vtep_p[k] = 0; mac_vid_p[k] = 0; end
+    always @(posedge clk) begin
+        mac_hit_p[10] <= mac_hit; mac_rem_p[10] <= mac_rem; mac_vtep_p[10] <= mac_vtep; mac_vid_p[10] <= mac_vid;
+        for (k = 11; k <= NP; k = k + 1) begin mac_hit_p[k] <= mac_hit_p[k-1]; mac_rem_p[k] <= mac_rem_p[k-1]; mac_vtep_p[k] <= mac_vtep_p[k-1]; mac_vid_p[k] <= mac_vid_p[k-1]; end
+    end
+    // --- routes: one hash table per prefix length 8..32 (512 x 64: [31:0] prefix [39:32] vrf [47:40] len [48] valid [63:52] nh) ---
+    wire [24:0]  rt_hit;
+    wire [11:0]  rt_nh [0:24];
+    reg  [7:0]   vrf_q7 = 0, vrf_q = 0; reg [31:0] kip_q7 = 0, kip_q = 0;
+    always @(posedge clk) begin vrf_q7 <= vrf5; kip_q7 <= kip5; vrf_q <= vrf_q7; kip_q <= kip_q7; end
+    genvar g;
+    generate for (g = 0; g < 25; g = g + 1) begin : rt
+        localparam [7:0] LEN = g + 8;
+        localparam [31:0] MASK = ~(32'hFFFFFFFF >> LEN);
+        wire [31:0] pfx = kip5 & MASK;
+        wire [31:0] h = crc32_8b({16'd0, LEN, vrf5, pfx});
+        reg  [8:0]  a = 0;
+        wire [63:0] q;
+        always @(posedge clk) a <= h[8:0];
+        sdp_ram #(64, 9) r (.clk(clk), .we(we_rt && tw_addr[13:9] == g), .waddr(tw_addr[8:0]), .wdata(tw_data[63:0]), .raddr(a), .q(q));
+        reg hit = 0; reg [11:0] nh = 0;
+        always @(posedge clk) begin hit <= q[48] && (q[47:40] == LEN) && (q[39:32] == vrf_q) && (q[31:0] == (kip_q & MASK)); nh <= q[63:52]; end
+        assign rt_hit[g] = hit; assign rt_nh[g] = nh;
+    end endgenerate
+    reg  [7:0]  a_def = 0;
+    wire [15:0] q_def;
+    always @(posedge clk) a_def <= vrf5;
+    sdp_ram #(16, 8) r_def (.clk(clk), .we(we_def), .waddr(tw_addr[7:0]), .wdata(tw_data[15:0]), .raddr(a_def), .q(q_def));
+    reg def_hit = 0; reg [11:0] def_nh = 0;
+    always @(posedge clk) begin def_hit <= q_def[0]; def_nh <= q_def[15:4]; end                  // P9
+    // P10: longest match
+    reg         l3_hit = 0; reg [11:0] nh_idx = 0;
+    integer m;
+    reg         f_hit; reg [11:0] f_nh;
+    always @* begin
+        f_hit = def_hit; f_nh = def_nh;
+        for (m = 0; m < 25; m = m + 1) if (rt_hit[m]) begin f_hit = 1'b1; f_nh = rt_nh[m]; end   // highest index = longest wins
+    end
+    always @(posedge clk) begin l3_hit <= f_hit; nh_idx <= f_nh; end
+    reg l3_hit_p [11:NP];
+    initial for (k = 11; k <= NP; k = k + 1) l3_hit_p[k] = 0;
+    always @(posedge clk) begin l3_hit_p[11] <= l3_hit; for (k = 12; k <= NP; k = k + 1) l3_hit_p[k] <= l3_hit_p[k-1]; end
+    // --- next hop (4096 x 96: [1:0] type 0 punt 1 local 2 remote 3 drop, [15:4] vid, [63:16] dmac, [71:64] vtep, [95:72] vni) ---
+    reg  [11:0] a_nh = 0;
+    wire [95:0] q_nh;
+    always @(posedge clk) a_nh <= nh_idx;                                                       // P11 address (from P10)
+    sdp_ram #(96, 12) r_nh (.clk(clk), .we(we_nh), .waddr(tw_addr[11:0]), .wdata(tw_data[95:0]), .raddr(a_nh), .q(q_nh));
+    reg  [95:0] NH = 0;                                                                          // P13
+    always @(posedge clk) NH <= q_nh;
+    reg  [95:0] NH_p [14:NP];
+    initial for (k = 14; k <= NP; k = k + 1) NH_p[k] = 0;
+    always @(posedge clk) begin NH_p[14] <= NH; for (k = 15; k <= NP; k = k + 1) NH_p[k] <= NH_p[k-1]; end
+    // --- VTEP (256 x 80: [31:0] ip [79:32] mac) --- index chosen at P13: next hop's for routed frames, else MAC entry's, else flood
+    wire [CW-1:0] c13 = pc[13];
+    wire        l3path13 = SIDE_N[0] ? (`C_DMAC(c13) == gw_mac) && `C_IP4(c13)
+                                     : (`C_VX(c13) && (vni_l3_p[13] || (`C_IDMAC(c13) == gw_mac)) && `C_IIP4(c13));
+    wire [7:0]  vtep_sel = l3path13 ? NH[71:64] : (mac_hit_p[13] && mac_rem_p[13]) ? mac_vtep_p[13] : E_p[13][15:8];
+    reg  [7:0]  a_vtep = 0;
+    wire [79:0] q_vtep;
+    always @(posedge clk) a_vtep <= vtep_sel;                                                   // P14 address
+    sdp_ram #(80, 8) r_vtep (.clk(clk), .we(we_vtep), .waddr(tw_addr[7:0]), .wdata(tw_data[79:0]), .raddr(a_vtep), .q(q_vtep));
+    reg  [79:0] VT = 0;                                                                          // P16
+    always @(posedge clk) VT <= q_vtep;
+    // ---------------- decision at P16 ----------------
+    wire [CW-1:0] c = pc[16];
+    wire [79:0] e = E_p[16];
+    wire [95:0] nh = NH_p[16];
+    wire        e_valid = e[0], e_l3 = e[1], e_punt = e[2], e_flood = e[3];
+    wire [23:0] e_l2vni = e[47:24];
+    wire [31:0] e_svi = e[79:48];
+    wire [1:0]  nh_type = nh[1:0];
+    wire [11:0] nh_vid = nh[15:4];
+    wire [47:0] nh_dmac = nh[63:16];
+    wire [23:0] nh_vni = nh[95:72];
+    wire [31:0] vt_ip = VT[31:0];
+    wire [47:0] vt_mac = VT[79:32];
+    // descriptor builder: {len(14, added later), dcp, rmac, rip, dmac, vni, pcp, vid, act}
+    function [171:0] D; input [3:0] act; input [11:0] vid; input [2:0] pcp; input [23:0] vni; input [47:0] dmac; input [31:0] rip; input [47:0] rmac; input dcp;
+        D = {dcp, rmac, rip, dmac, vni, pcp, vid, act};
+    endfunction
+    reg          r_en_x, r_en_h;
+    reg  [171:0] r_dx, r_dh;
+    reg  [2:0]   r_cnt;                                   // counter select: 0 none 1 punt 2 inject 3 flood 4 l2 5 l3 6 drop 7 dcp
+    reg          r_miss;
+    wire         to_me   = SIDE_N[0] ? (`C_DIP(c) == e_svi) : (`C_IDIP(c) == e_svi);
+    wire [7:0]   ttl_eff = SIDE_N[0] ? `C_TTL(c) : `C_ITTL(c);
+    wire         l3ok    = e_l3 && !to_me && (ttl_eff > 8'd1) && l3_hit_p[16] && (nh_type == 2'd1 || nh_type == 2'd2);
+    wire [171:0] PUNT_H  = D(4'd3, ctl_vid, ctl_pcp, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0);
+    wire [171:0] ENCAP_X = D(4'd5, 12'd0, 3'd0, e_l2vni, 48'd0, vt_ip, vt_mac, 1'b0);
+    always @* begin
+        r_en_x = 1'b0; r_en_h = 1'b0; r_dx = 172'd0; r_dh = 172'd0; r_cnt = 3'd0; r_miss = 1'b0;
+        if (!fwd_en) begin r_en_x = 1'b1; r_dx = D(4'd0, 12'd0, 3'd0, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); end
+        else if (SIDE_N[0]) begin
+            if (`C_CTL(c) && punt_en) begin                                    // inject: pop control tag
+                r_en_h = `C_INTAG(c); r_en_x = !`C_INTAG(c);
+                r_dx = D(4'd4, 12'd0, 3'd0, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); r_dh = r_dx; r_cnt = 3'd2;
+            end else if (!e_valid) begin r_cnt = 3'd6; r_miss = 1'b1; end
+            else if (e_punt) begin r_en_h = 1'b1; r_dh = PUNT_H; r_cnt = 3'd1; end
+            else if (`C_DMAC(c) == gw_mac) begin
+                if (`C_IP4(c) && l3ok) begin
+                    if (nh_type == 2'd1) begin r_en_h = 1'b1; r_dh = D(4'd7, nh_vid, 3'd0, 24'd0, nh_dmac, 32'd0, 48'd0, 1'b0); r_cnt = 3'd5; end
+                    else begin r_en_x = 1'b1; r_dx = D(4'd8, 12'd0, 3'd0, nh_vni, nh_dmac, vt_ip, vt_mac, 1'b0); r_cnt = 3'd5; end
+                end else if (`C_IP4(c) && e_l3 && l3_hit_p[16] && nh_type == 2'd3 && !to_me) r_cnt = 3'd6;   // route says drop
+                else begin r_en_h = 1'b1; r_dh = PUNT_H; r_cnt = 3'd1; end
+            end else if (`C_BCAST(c)) begin
+                r_en_x = e_flood; r_dx = ENCAP_X; r_en_h = punt_en; r_dh = PUNT_H; r_cnt = 3'd3;
+            end else if (mac_hit_p[16] && mac_rem_p[16]) begin r_en_x = 1'b1; r_dx = ENCAP_X; r_cnt = 3'd4; end
+            else if (mac_hit_p[16]) begin r_en_h = 1'b1; r_dh = D(4'd0, 12'd0, 3'd0, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); r_cnt = 3'd4; end
+            else begin r_en_x = e_flood; r_dx = ENCAP_X; r_cnt = e_flood ? 3'd3 : 3'd6; end
+        end else begin
+            if (!`C_VX(c)) begin r_en_x = 1'b1; r_dx = D(4'd3, ctl_vid, ctl_pcp, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); r_cnt = 3'd1; end
+            else if (!vni_hit_p[16]) begin r_cnt = 3'd6; r_miss = 1'b1; end
+            else if (vni_l3_p[16]) begin
+                if (`C_IIP4(c) && l3_hit_p[16] && nh_type == 2'd1 && (ttl_eff > 8'd1)) begin
+                    r_en_x = 1'b1; r_dx = D(4'd7, nh_vid, 3'd0, 24'd0, nh_dmac, 32'd0, 48'd0, 1'b1); r_cnt = 3'd5;
+                end else if (`C_IIP4(c) && l3_hit_p[16] && nh_type == 2'd3) r_cnt = 3'd6;
+                else begin r_en_x = 1'b1; r_dx = D(4'd3, ctl_vid, ctl_pcp, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); r_cnt = 3'd1; end   // raw punt
+            end else begin                                                       // L2VNI
+                if (`C_IDMAC(c) == gw_mac) begin
+                    if (`C_IIP4(c) && e_valid && l3ok && nh_type == 2'd1) begin
+                        r_en_x = 1'b1; r_dx = D(4'd7, nh_vid, 3'd0, 24'd0, nh_dmac, 32'd0, 48'd0, 1'b1); r_cnt = 3'd5;
+                    end else begin r_en_x = 1'b1; r_dx = D(4'd9, vni_vid_p[16], 3'd0, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); r_cnt = 3'd1; end
+                end else if (mac_hit_p[16] && mac_rem_p[16]) r_cnt = 3'd6;       // split horizon
+                else begin r_en_x = 1'b1; r_dx = D(4'd6, vni_vid_p[16], 3'd0, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); r_cnt = 3'd7; end
+            end
+        end
+    end
+    // ---------------- result FIFO (written at P16, read by the delayed stream) ----------------
+    (* ramstyle = "logic" *) reg [347:0] rf [0:15];
+    reg  [3:0]   rf_w = 0, rf_r = 0;
+    initial for (k = 0; k < 16; k = k + 1) rf[k] = 0;
+    wire [347:0] rf_head = rf[rf_r];
+    // ---------------- delay line ----------------
+    reg          dv [0:DLY-1]; reg dsop [0:DLY-1]; reg deop [0:DLY-1]; reg derr [0:DLY-1]; reg [5:0] dlb [0:DLY-1]; reg [255:0] dd [0:DLY-1];
+    initial for (k = 0; k < DLY; k = k + 1) begin dv[k] = 0; dsop[k] = 0; deop[k] = 0; derr[k] = 0; dlb[k] = 0; dd[k] = 0; end
+    always @(posedge clk) begin
+        dv[0] <= iv; dsop[0] <= isop; deop[0] <= ieop; derr[0] <= ierr; dlb[0] <= ilb; dd[0] <= id;
+        for (k = 1; k < DLY; k = k + 1) begin dv[k] <= dv[k-1]; dsop[k] <= dsop[k-1]; deop[k] <= deop[k-1]; derr[k] <= derr[k-1]; dlb[k] <= dlb[k-1]; dd[k] <= dd[k-1]; end
+    end
+    assign ov = dv[DLY-1]; assign osop = dsop[DLY-1]; assign oeop = deop[DLY-1]; assign oerr = derr[DLY-1]; assign olb = dlb[DLY-1]; assign od = dd[DLY-1];
+    reg  [8:0]  wcnt = 9'd0;                        // words of the delayed frame before the current one
+    wire [13:0] len = {wcnt, 5'd0} + {8'd0, olb};
+    always @(posedge clk) if (ov) wcnt <= osop ? 9'd1 : wcnt + 9'd1;
+    wire        pop = ov && oeop;
+    reg  [15:0] rf_under = 16'd0;
+    reg  [31:0] c_punt = 0, c_inject = 0, c_flood = 0, c_l2 = 0, c_l3 = 0, c_drop = 0, c_dcp = 0, c_miss = 0;
+    reg  [2:0]  sync_clr = 0;
+    always @(posedge clk) begin
+        sync_clr <= {sync_clr[1:0], clr};
+        if (pv[16]) begin
+            rf[rf_w] <= {r_cnt, r_miss, r_en_x, r_en_h, r_dx, r_dh}; rf_w <= rf_w + 4'd1;
+            case (r_cnt) 3'd1: c_punt <= c_punt + 1; 3'd2: c_inject <= c_inject + 1; 3'd3: c_flood <= c_flood + 1; 3'd4: c_l2 <= c_l2 + 1;
+                         3'd5: c_l3 <= c_l3 + 1; 3'd6: c_drop <= c_drop + 1; 3'd7: c_dcp <= c_dcp + 1; default: ; endcase
+            if (r_miss) c_miss <= c_miss + 1;
+        end
+        if (pop) rf_r <= rf_r + 4'd1;
+        if (ov && osop && rf_w == rf_r) rf_under <= rf_under + 16'd1;
+        if (sync_clr[1] ^ sync_clr[2]) begin c_punt <= 0; c_inject <= 0; c_flood <= 0; c_l2 <= 0; c_l3 <= 0; c_drop <= 0; c_dcp <= 0; c_miss <= 0; end
+    end
+    assign en_x = rf_head[345]; assign en_h = rf_head[344];
+    assign desc_x = {len, rf_head[343:172]}; assign desc_h = {len, rf_head[171:0]};
+    assign dbg = {rf_under, 8'd0, rf_w, rf_r};
+    assign n_punt = c_punt; assign n_inject = c_inject; assign n_flood = c_flood; assign n_l2 = c_l2; assign n_l3 = c_l3; assign n_drop = c_drop; assign n_dcp = c_dcp; assign n_miss = c_miss;
+endmodule

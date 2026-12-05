@@ -1,0 +1,199 @@
+// Frame editor on the transmit side: output = A ++ input[k:], where A (up to 128 bytes) is built from the frame's first
+// words and the descriptor, per action. Input words are pulled (irdy) only when needed and output words are offered
+// with a valid/ready handshake, so the editor stalls instead of overflowing. The frame length is known in advance from
+// the descriptor, which makes the length fields and IP checksum of a VXLAN header possible in the first output word.
+// Actions:
+//   0 pass            1 drop             2 swap outer TCI (untagged: push)      3 push tag       4 pop tag (untagged: pass)
+//   5 VXLAN encap (outer tag stripped; VNI, remote IP and outer dst MAC from the descriptor)
+//   6 VXLAN decap + push tag vid                 9 VXLAN decap + push control tag + tag vid (punt of a decapsulated frame)
+//   7 route to a local VLAN: dst MAC := dmac, src MAC := rt_mac, TTL/hop limit - 1, IPv4 checksum fixed, tag vid (0 = none)
+//   8 route into an L3VNI: same rewrite, no tag, then VXLAN encap (vni, rip, rmac)
+// dcp: the input frame is VXLAN-encapsulated (inner Ethernet at 50, inner IP header at 64) - for actions 7 and 8.
+// Descriptor (valid with the sop word): {len, dcp, rmac, rip, dmac, vni, pcp, vid, act}.
+module frame_edit (
+    input  wire         clk, clr,
+    input  wire         iv, isop, ieop, ierr,
+    input  wire [5:0]   ilb,
+    input  wire [255:0] id,
+    input  wire [185:0] idesc,
+    output wire         irdy,
+    input  wire [47:0]  my_mac,                     // outer source MAC (underlay)
+    input  wire [47:0]  rt_mac,                     // router MAC written as source of routed frames (anycast gateway MAC)
+    input  wire [31:0]  my_ip,                      // local VTEP IP
+    input  wire [11:0]  ctl_vid,
+    input  wire [2:0]   ctl_pcp,
+    output reg          ov = 1'b0, osop = 1'b0, oeop = 1'b0, oerr = 1'b0,
+    output reg  [5:0]   olb = 6'd0,
+    output reg  [255:0] od = 256'd0,
+    input  wire         ordy,
+    output wire [31:0]  n_frames, n_drop, n_encap, n_decap
+);
+    // ---------------- descriptor ----------------
+    wire [3:0]  d_act  = idesc[3:0];
+    wire [11:0] d_vid  = idesc[15:4];
+    wire [2:0]  d_pcp  = idesc[18:16];
+    wire [23:0] d_vni  = idesc[42:19];
+    wire [47:0] d_dmac = idesc[90:43];
+    wire [31:0] d_rip  = idesc[122:91];
+    wire [47:0] d_rmac = idesc[170:123];
+    wire        d_dcp  = idesc[171];
+    wire [13:0] d_len  = idesc[185:172];
+    // ---------------- input side: 4-word ring buffer indexed by absolute input word number ----------------
+    reg  [255:0] buf0 = 0, buf1 = 0, buf2 = 0, buf3 = 0;
+    reg  [15:0]  in_cnt = 16'd0;                     // words of this frame pulled so far (= index of the next word)
+    reg          in_done = 1'b0, in_err = 1'b0;
+    reg  [15:0]  in_len = 16'd0;
+    reg  [3:0]   act = 4'd0;
+    reg  [11:0]  vid = 12'd0;
+    reg  [2:0]   pcp = 3'd0;
+    reg  [23:0]  vni = 24'd0;
+    reg  [47:0]  dmac = 48'd0, rmac = 48'd0;
+    reg  [31:0]  rip = 32'd0;
+    reg          dcp = 1'b0;
+    reg          active = 1'b0;
+    reg  [15:0]  out_pos = 16'd0;                    // byte offset in the output stream of the next output word
+    reg  [15:0]  in_base = 16'd0;                    // lowest absolute input word still needed
+    reg  [7:0]   alen = 8'd0;                        // bytes in A
+    reg  [7:0]   kskip = 8'd0;                       // input bytes skipped
+    reg  [1023:0] A = 1024'd0;
+    reg          a_ready = 1'b0;
+    reg  [31:0]  cf = 0, cd = 0, ce = 0, cx = 0;
+    reg  [2:0]   sync_clr = 3'd0;
+    // ---------------- output window control (all registered; updated when A is built and on every fire) ----------------
+    reg  [15:0]  out_len = 16'd0;
+    reg signed [17:0] b_lo = 18'sd0;                 // input byte offset of output byte out_pos
+    reg signed [17:0] w_hi = 18'sd0;                 // highest input word needed for the current output word
+    reg          is_last = 1'b0;
+    reg  [31:0]  amask = 32'd0;                      // output bytes taken from A
+    wire [5:0]   last_lb = out_len[4:0] == 5'd0 ? 6'd32 : {1'b0, out_len[4:0]};
+    wire signed [17:0] w_lo = b_lo >>> 5;
+    wire               need_in = (b_lo + 18'sd31 >= 0);
+    wire               have_in = !need_in || in_done || ($signed({2'b0, in_cnt}) > w_hi);
+    wire   want_more = active && !in_done && ((act == 4'd1) || ((in_cnt < in_base + 16'd4) && (a_ready || in_cnt < 16'd4)));
+    assign irdy = !active ? 1'b1 : want_more;
+    function [31:0] mask_at; input [15:0] pos; input [7:0] al; integer j; begin for (j = 0; j < 32; j = j + 1) mask_at[j] = (pos + j < {8'd0, al}); end endfunction
+    // ---------------- window selection ----------------
+    wire [4:0]   sh = b_lo[4:0];
+    wire [1:0]   wa_slot = w_lo[1:0], wb_slot = w_lo[1:0] + 2'd1;
+    wire [255:0] wa = (w_lo < 0) ? 256'd0 : (wa_slot == 2'd0 ? buf0 : wa_slot == 2'd1 ? buf1 : wa_slot == 2'd2 ? buf2 : buf3);
+    wire [255:0] wb = (wb_slot == 2'd0 ? buf0 : wb_slot == 2'd1 ? buf1 : wb_slot == 2'd2 ? buf2 : buf3);
+    wire [511:0] win = {wb, wa};
+    wire [255:0] shifted = win[8*sh +: 256];
+    wire [255:0] Aw = A[256*out_pos[6:5] +: 256];
+    reg  [255:0] outw;
+    integer j;
+    always @* for (j = 0; j < 32; j = j + 1) outw[8*j +: 8] = amask[j] ? Aw[8*j +: 8] : shifted[8*j +: 8];
+    // ---------------- head builder: three pipelined stages once the needed words are in ----------------
+    wire [1023:0] H = {buf3, buf2, buf1, buf0};
+    wire         tag0 = (buf0[8*12 +: 16] == 16'h0081);
+    wire [31:0]  tag  = {vid[7:0], pcp, 1'b0, vid[11:8], 8'h00, 8'h81};
+    wire [31:0]  ctag = {ctl_vid[7:0], ctl_pcp, 1'b0, ctl_vid[11:8], 8'h00, 8'h81};
+    wire [7:0]   l3_off = dcp ? 8'd64 : (tag0 ? 8'd18 : 8'd14);     // input offset of the IP header for routing actions
+    wire [15:0]  etype  = H[8*(l3_off - 8'd2) +: 16];
+    wire         is_v6  = (etype == 16'hDD86);
+    wire [319:0] iph_in = H[8*l3_off +: 320];
+    wire [7:0]   iplen = is_v6 ? 8'd40 : 8'd20;
+    wire [2:0]   need_words = (act <= 4'd5) ? 3'd1 : (act == 4'd6 || act == 4'd9) ? 3'd2 : dcp ? (is_v6 ? 3'd4 : 3'd3) : 3'd2;
+    wire         head_words_in = in_done || (in_cnt >= {13'd0, need_words});
+    // H1
+    reg          h1 = 1'b0, h2 = 1'b0, h3 = 1'b0;
+    reg          tag0_r = 0, v6_r = 0; reg [7:0] l3_r = 0, iplen_r = 0; reg [15:0] etype_r = 0; reg [319:0] iph_r = 0;
+    reg  [15:0]  inner_len_r = 0;
+    reg  [95:0]  eth_r = 0, inner_macs_r = 0;
+    wire [15:0]  inner_len = (act == 4'd5) ? in_len - (tag0 ? 16'd4 : 16'd0) : in_len - {8'd0, l3_off} + 16'd14;
+    // H2
+    reg  [15:0]  ip_len_r = 0, udp_len_r = 0; reg [19:0] csum1_r = 0; reg [16:0] ck1_r = 0; reg [319:0] iph_out_r = 0;
+    // H3 wires
+    wire [16:0]  csum2 = csum1_r[15:0] + csum1_r[19:16];
+    wire [15:0]  csum  = ~(csum2[15:0] + csum2[16]);
+    wire [15:0]  sport = 16'hC000 | {4'd0, vni[11:0]};
+    wire [399:0] vxh = {8'd0, vni[7:0], vni[15:8], vni[23:16], 8'd0, 8'd0, 8'd0, 8'h08,
+                        16'd0, udp_len_r[7:0], udp_len_r[15:8], 8'hB5, 8'h12, sport[7:0], sport[15:8],
+                        rip[7:0], rip[15:8], rip[23:16], rip[31:24], my_ip[7:0], my_ip[15:8], my_ip[23:16], my_ip[31:24],
+                        csum[7:0], csum[15:8], 8'h11, 8'd64, 8'h00, 8'h40, 8'h00, 8'h00, ip_len_r[7:0], ip_len_r[15:8], 8'h00, 8'h45,
+                        8'h00, 8'h08, my_mac[7:0], my_mac[15:8], my_mac[23:16], my_mac[31:24], my_mac[39:32], my_mac[47:40],
+                        rmac[7:0], rmac[15:8], rmac[23:16], rmac[31:24], rmac[39:32], rmac[47:40]};
+    wire [95:0]  rt_macs = {rt_mac[7:0], rt_mac[15:8], rt_mac[23:16], rt_mac[31:24], rt_mac[39:32], rt_mac[47:40],
+                            dmac[7:0], dmac[15:8], dmac[23:16], dmac[31:24], dmac[39:32], dmac[47:40]};
+    wire         l3_tagged = (vid != 12'd0);
+    wire [15:0]  ck_out = ck1_r[15:0] + ck1_r[16];
+    reg  [319:0] iph_fin;                            // routed IP header with the IPv4 checksum patched
+    always @* begin iph_fin = iph_out_r; if (!v6_r) begin iph_fin[8*10 +: 8] = ck_out[15:8]; iph_fin[8*11 +: 8] = ck_out[7:0]; end end
+    reg  [1023:0] n_A; reg [7:0] n_alen, n_k;
+    always @* begin
+        n_A = 1024'd0; n_alen = 8'd0; n_k = 8'd0;
+        case (act)
+            4'd2: begin n_A = {928'd0, tag, eth_r}; n_alen = 8'd16; n_k = tag0_r ? 8'd16 : 8'd12; end
+            4'd3: begin n_A = {928'd0, tag, eth_r}; n_alen = 8'd16; n_k = 8'd12; end
+            4'd4: begin n_A = {928'd0, eth_r}; n_alen = 8'd12; n_k = tag0_r ? 8'd16 : 8'd12; end
+            4'd5: begin n_A = {528'd0, eth_r, vxh}; n_alen = 8'd62; n_k = tag0_r ? 8'd16 : 8'd12; end
+            4'd6: begin n_A = {896'd0, tag, inner_macs_r}; n_alen = 8'd16; n_k = 8'd62; end
+            4'd9: begin n_A = {864'd0, tag, ctag, inner_macs_r}; n_alen = 8'd20; n_k = 8'd62; end
+            4'd7: begin
+                if (l3_tagged) begin n_A = {560'd0, iph_fin, etype_r, tag, rt_macs}; n_alen = 8'd18 + iplen_r; end
+                else           begin n_A = {592'd0, iph_fin, etype_r, rt_macs};      n_alen = 8'd14 + iplen_r; end
+                n_k = l3_r + iplen_r;
+            end
+            4'd8: begin n_A = {192'd0, iph_fin, etype_r, rt_macs, vxh}; n_alen = 8'd64 + iplen_r; n_k = l3_r + iplen_r; end
+            default: ;
+        endcase
+    end
+    wire [16:0]  n_out_len = {9'd0, n_alen} + {1'b0, in_len} - {9'd0, n_k};
+    wire signed [17:0] n_b_lo = $signed({10'd0, n_k}) - $signed({10'd0, n_alen});
+    wire signed [17:0] b_lo_n = b_lo + 18'sd32;
+    // ---------------- control ----------------
+    wire emit = active && a_ready && have_in && (!is_last || in_done) && (act != 4'd1);
+    wire fire = emit && (!ov || ordy);
+    wire start = iv && irdy && !active;             // a new frame's first word is being accepted this cycle
+    always @(posedge clk) begin
+        sync_clr <= {sync_clr[1:0], clr};
+        if (ov && ordy) ov <= 1'b0;
+        if (iv && irdy) begin
+            case (active ? in_cnt[1:0] : 2'd0) 2'd0: buf0 <= id; 2'd1: buf1 <= id; 2'd2: buf2 <= id; default: buf3 <= id; endcase
+            if (!active) begin
+                active <= 1'b1; in_cnt <= 16'd1; in_done <= ieop; in_err <= ierr; in_len <= {2'd0, d_len};
+                act <= d_act; vid <= d_vid; pcp <= d_pcp; vni <= d_vni; dmac <= d_dmac; rip <= d_rip; rmac <= d_rmac; dcp <= d_dcp;
+                out_pos <= 16'd0; in_base <= 16'd0; a_ready <= 1'b0; h1 <= 1'b0; h2 <= 1'b0; h3 <= 1'b0;
+                if (d_act == 4'd1) cd <= cd + 32'd1;
+            end else begin
+                in_cnt <= in_cnt + 16'd1; if (ieop) in_done <= 1'b1; if (ierr) in_err <= 1'b1;
+            end
+        end
+        // head build pipeline: H1 (field extraction) -> H2 (sums) -> H3 (assembly)
+        h1 <= active && !a_ready && !h1 && !h2 && !h3 && head_words_in && (act != 4'd1);
+        if (h1 && !start) begin
+            tag0_r <= tag0; v6_r <= is_v6; l3_r <= l3_off; iplen_r <= iplen; etype_r <= etype; iph_r <= iph_in; inner_len_r <= inner_len;
+            eth_r <= buf0[95:0]; inner_macs_r <= H[8*50 +: 96];
+        end
+        h2 <= h1 && active && !a_ready && !start;
+        if (h2 && !start) begin
+            ip_len_r <= inner_len_r + 16'd36; udp_len_r <= inner_len_r + 16'd16;
+            csum1_r <= 20'h4500 + (inner_len_r + 16'd36) + 20'h4000 + 20'h4011 + my_ip[31:16] + my_ip[15:0] + rip[31:16] + rip[15:0];
+            ck1_r <= {iph_r[8*10 +: 8], iph_r[8*11 +: 8]} + 17'h0100;
+            iph_out_r <= iph_r;
+            if (v6_r) iph_out_r[8*7 +: 8] <= iph_r[8*7 +: 8] - 8'd1;
+            else iph_out_r[8*8 +: 8] <= iph_r[8*8 +: 8] - 8'd1;
+        end
+        h3 <= h2 && active && !a_ready && !start;
+        if (h3 && !start) begin
+            A <= n_A; alen <= n_alen; kskip <= n_k; a_ready <= 1'b1;
+            out_len <= n_out_len[15:0]; b_lo <= n_b_lo; w_hi <= (n_b_lo + 18'sd31) >>> 5;
+            is_last <= (16'd32 >= n_out_len[15:0]); amask <= mask_at(16'd0, n_alen);
+        end
+        if (fire) begin
+            ov <= 1'b1; osop <= (out_pos == 16'd0); oeop <= is_last; olb <= is_last ? last_lb : 6'd32; od <= outw; oerr <= in_err;
+            out_pos <= out_pos + 16'd32; b_lo <= b_lo_n; w_hi <= (b_lo_n + 18'sd31) >>> 5;
+            is_last <= (out_pos + 16'd64 >= out_len); amask <= mask_at(out_pos + 16'd32, alen);
+            if (w_lo > 0 && w_lo[15:0] > in_base) in_base <= w_lo[15:0];
+            if (is_last) begin
+                active <= 1'b0; cf <= cf + 32'd1;
+                if (act == 4'd5 || act == 4'd8) ce <= ce + 32'd1;
+                if (act == 4'd6 || act == 4'd9) cx <= cx + 32'd1;
+            end
+        end
+        if (active && act == 4'd1 && in_done) active <= 1'b0;
+        if (start) begin h1 <= 1'b0; h2 <= 1'b0; h3 <= 1'b0; end
+        if (sync_clr[1] ^ sync_clr[2]) begin cf <= 0; cd <= 0; ce <= 0; cx <= 0; end
+    end
+    assign n_frames = cf; assign n_drop = cd; assign n_encap = ce; assign n_decap = cx;
+endmodule

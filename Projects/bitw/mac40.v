@@ -173,15 +173,20 @@ module fw_fifo (
     input  wire         iv, isop, ieop, ierr,
     input  wire [5:0]   ilb,
     input  wire [255:0] id,
+    input  wire [185:0] idesc,                      // frame descriptor, sampled with the eop word
     output wire [31:0]  n_in, n_drop, n_level,
     input  wire         rclk, rclr,
     output wire         ov, osop, oeop, oerr,
     output wire [5:0]   olb,
     output wire [255:0] od,
+    output wire [185:0] odesc,                      // descriptor of the frame being read
     input  wire         ordy,                       // pop
     output wire [31:0]  n_out,
     output wire [31:0]  dbg
 );
+    // Whole-frame admission: a frame is written only when 512 words are free; its descriptor goes into the token FIFO with
+    // the last word. The read side starts a frame only when its token is visible (a few cycles after it appears, so the
+    // data words written before it are visible too) and pops the token with the frame's last word.
     wire        wfull, tfull, rempty, tempty;
     wire [12:0] wused;
     reg         drop = 1'b0;
@@ -197,34 +202,32 @@ module fw_fifo (
         if (sync_wclr[1] ^ sync_wclr[2]) begin nin <= 32'd0; ndrop <= 32'd0; end
     end
     wire [264:0] rq;
-    reg          rpop_tok;
     dcfifo #(.lpm_width(265), .lpm_numwords(8192), .lpm_widthu(13), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
              .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
     dfifo (.data({ierr, isop, ieop, ilb, id}), .wrreq(wr), .wrclk(wclk), .rdreq(ordy && ov), .rdclk(rclk), .q(rq), .rdempty(rempty), .wrfull(wfull),
            .wrusedw(wused), .aclr(1'b0), .eccstatus(), .rdfull(), .rdusedw(), .wrempty());
-    wire [0:0] tq;
-    dcfifo #(.lpm_width(1), .lpm_numwords(1024), .lpm_widthu(10), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
+    wire [185:0] tq;
+    wire         inframe_pop = ordy && ov && oeop;
+    dcfifo #(.lpm_width(186), .lpm_numwords(1024), .lpm_widthu(10), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
              .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
-    tfifo (.data(1'b1), .wrreq(wr && ieop), .wrclk(wclk), .rdreq(rpop_tok), .rdclk(rclk), .q(tq), .rdempty(tempty), .wrfull(tfull),
+    tfifo (.data(idesc), .wrreq(wr && ieop), .wrclk(wclk), .rdreq(inframe_pop), .rdclk(rclk), .q(tq), .rdempty(tempty), .wrfull(tfull),
            .aclr(1'b0), .eccstatus(), .rdfull(), .rdusedw(), .wrempty(), .wrusedw());
     assign n_in = nin; assign n_drop = ndrop; assign n_level = {19'd0, wused};
-    reg  [7:0] credit = 8'd0;
-    reg  [7:0] tok_dly [0:7];
-    integer    d;
-    initial for (d = 0; d < 8; d = d + 1) tok_dly[d] = 8'd0;
-    always_comb rpop_tok = !tempty && (credit < 8'd200);
-    assign ov = !rempty && (credit != 8'd0);
-    assign {oerr, osop, oeop, olb, od} = rq;
+    reg  [2:0] tok_wait = 3'd4;                   // cycles to wait after a token becomes the head before starting its frame
+    reg        inframe = 1'b0;
     always @(posedge rclk) begin
         sync_rclr <= {sync_rclr[1:0], rclr};
-        tok_dly[0] <= rpop_tok ? 8'd1 : 8'd0;
-        for (d = 1; d < 8; d = d + 1) tok_dly[d] <= tok_dly[d-1];
-        credit <= credit + tok_dly[7] - ((ordy && ov && oeop) ? 8'd1 : 8'd0);
-        if (ordy && ov && oeop) nout <= nout + 32'd1;
+        if (tempty || inframe_pop) tok_wait <= 3'd4;
+        else if (tok_wait != 3'd0) tok_wait <= tok_wait - 3'd1;
+        if (ordy && ov) inframe <= !oeop;
+        if (inframe_pop) nout <= nout + 32'd1;
         if (sync_rclr[1] ^ sync_rclr[2]) nout <= 32'd0;
     end
+    assign ov = !rempty && !tempty && (inframe || tok_wait == 3'd0);
+    assign {oerr, osop, oeop, olb, od} = rq;
+    assign odesc = tq;
     assign n_out = nout;
-    assign dbg = {wused, 3'd0, wfull, tfull, rempty, tempty, 4'd0, credit};
+    assign dbg = {wused, 3'd0, wfull, tfull, rempty, tempty, 4'd0, 4'd0, inframe, tok_wait};
 endmodule
 
 // ---------------------------------------------------------------------------------------------------------------

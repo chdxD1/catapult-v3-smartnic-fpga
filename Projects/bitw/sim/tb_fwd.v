@@ -1,0 +1,138 @@
+`timescale 1ns/1ps
+module tb_fwd;
+    `include "hash32.v"
+    reg clk = 0; always #2.5 clk = ~clk;
+    reg fwd_en = 1, punt_en = 1;
+    localparam [47:0] GW = 48'h02CA7A000010, MA1 = 48'h0000000000A1, MB1 = 48'h0000000000B1, MC2 = 48'h0000000000C2, MDD = 48'h0000000000DD, VTM = 48'h7CFE90B4B580;
+    localparam [31:0] MYIP = 32'hC0A85A01, VTIP = 32'hC0A85A02, SVI100 = 32'hC0A85101, SVI200 = 32'hC0A85201;
+    reg tw_we = 0; reg [3:0] tw_sel = 0; reg [15:0] tw_addr = 0; reg [127:0] tw_data = 0;
+    reg iv = 0, isop = 0, ieop = 0, ierr = 0; reg [5:0] ilb = 0; reg [255:0] id = 0; reg cur_side = 1;
+    wire iv_n = iv && cur_side, iv_q = iv && !cur_side;
+    wire ovn, osopn, oeopn, oerrn; wire [5:0] olbn; wire [255:0] odn; wire enxn, enhn; wire [185:0] dxn, dhn;
+    wire ovq, osopq, oeopq, oerrq; wire [5:0] olbq; wire [255:0] odq; wire enxq, enhq; wire [185:0] dxq, dhq;
+    wire [31:0] cn [0:8]; wire [31:0] cq [0:8];
+    fwd #(.SIDE_N(1)) n (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
+        .tw_we(tw_we), .tw_sel(tw_sel), .tw_addr(tw_addr), .tw_data(tw_data), .iv(iv_n), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id),
+        .ov(ovn), .osop(osopn), .oeop(oeopn), .oerr(oerrn), .olb(olbn), .od(odn), .en_x(enxn), .en_h(enhn), .desc_x(dxn), .desc_h(dhn),
+        .n_punt(cn[0]), .n_inject(cn[1]), .n_flood(cn[2]), .n_l2(cn[3]), .n_l3(cn[4]), .n_drop(cn[5]), .n_dcp(cn[6]), .n_miss(cn[7]), .dbg(cn[8]));
+    fwd #(.SIDE_N(0)) q (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
+        .tw_we(tw_we), .tw_sel(tw_sel), .tw_addr(tw_addr), .tw_data(tw_data), .iv(iv_q), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id),
+        .ov(ovq), .osop(osopq), .oeop(oeopq), .oerr(oerrq), .olb(olbq), .od(odq), .en_x(enxq), .en_h(enhq), .desc_x(dxq), .desc_h(dhq),
+        .n_punt(cq[0]), .n_inject(cq[1]), .n_flood(cq[2]), .n_l2(cq[3]), .n_l3(cq[4]), .n_drop(cq[5]), .n_dcp(cq[6]), .n_miss(cq[7]), .dbg(cq[8]));
+    task tw; input [3:0] sel; input [15:0] addr; input [127:0] data; begin @(negedge clk); tw_we = 1; tw_sel = sel; tw_addr = addr; tw_data = data; @(negedge clk); tw_we = 0; end endtask
+    // table helpers (same layouts as the host tool)
+    task set_vlan; input [11:0] vid; input l3; input punt; input floodv; input [7:0] fvtep; input [7:0] vrf; input [23:0] l2vni; input [31:0] svi;
+        tw(0, vid, {48'd0, svi, l2vni, vrf, fvtep, 4'd0, floodv, punt, l3, 1'b1}); endtask
+    task set_mac; input [11:0] bd; input [47:0] mac; input remote; input [7:0] vtep; input [11:0] vid; reg [63:0] key; reg [31:0] h;
+        begin key = {mac, 4'd0, bd}; h = crc32_8b(key); tw(1, {5'd0, h[10:0]}, {36'd0, vid, vtep, 6'd0, remote, 1'b1, key}); end endtask
+    task set_vni; input [23:0] vni; input l3; input [11:0] vid; input [7:0] vrf; reg [31:0] h;
+        begin h = crc32_4b({8'd0, vni}); tw(3, {7'd0, h[8:0]}, {80'd0, vrf, vid, 2'd0, l3, 1'b1, vni}); end endtask
+    task set_vtep; input [7:0] idx; input [31:0] ip; input [47:0] mac; tw(5, idx, {48'd0, mac, ip}); endtask
+    task set_route; input [7:0] vrf; input [31:0] pfx; input [7:0] len; input [11:0] nh; reg [31:0] h;
+        begin h = crc32_8b({16'd0, len, vrf, pfx}); tw(6, {2'd0, len - 8'd8, h[8:0]}, {64'd0, nh, 3'd0, 1'b1, len, vrf, pfx}); end endtask
+    task set_def; input [7:0] vrf; input [11:0] nh; tw(7, vrf, {112'd0, nh, 3'd0, 1'b1}); endtask
+    task set_nh; input [11:0] idx; input [1:0] typ; input [11:0] vid; input [47:0] dmac; input [7:0] vtep; input [23:0] vni; tw(8, idx, {32'd0, vni, vtep, dmac, vid, 2'd0, typ}); endtask
+    // frames
+    reg [7:0] fb [0:255]; integer flen;
+    task eth; input [47:0] dst; input [47:0] src; input [11:0] vid; input [15:0] et; integer i; begin
+        for (i = 0; i < 6; i = i + 1) begin fb[i] = dst[8*(5-i) +: 8]; fb[6+i] = src[8*(5-i) +: 8]; end
+        flen = 12;
+        if (vid != 0) begin fb[12] = 8'h81; fb[13] = 0; fb[14] = vid[11:8]; fb[15] = vid[7:0]; flen = 16; end
+        fb[flen] = et[15:8]; fb[flen+1] = et[7:0]; flen = flen + 2;
+    end endtask
+    task ip4; input [31:0] dst; input [7:0] ttl; input [7:0] proto; input [15:0] plen; integer i; begin
+        for (i = 0; i < 20; i = i + 1) fb[flen+i] = 0;
+        fb[flen] = 8'h45; fb[flen+2] = (plen + 20) >> 8; fb[flen+3] = (plen + 20) & 255; fb[flen+8] = ttl; fb[flen+9] = proto;
+        fb[flen+12] = 8'hC0; fb[flen+13] = 8'hA8; fb[flen+14] = 8'h51; fb[flen+15] = 8'h0A;
+        for (i = 0; i < 4; i = i + 1) fb[flen+16+i] = dst[8*(3-i) +: 8];
+        flen = flen + 20;
+    end endtask
+    task pad; input integer total; begin while (flen < total) begin fb[flen] = flen; flen = flen + 1; end end endtask
+    task vxlan; input [31:0] odst; input [15:0] dport; input [23:0] vni; input [47:0] idst; input [15:0] iet; integer i; begin
+        eth(VTM, 48'h7CFE90B4B580, 0, 16'h0800); ip4(odst, 64, 17, 200);
+        fb[flen] = 8'hC0; fb[flen+1] = 0; fb[flen+2] = dport[15:8]; fb[flen+3] = dport[7:0]; fb[flen+4] = 0; fb[flen+5] = 200; fb[flen+6] = 0; fb[flen+7] = 0; flen = flen + 8;
+        fb[flen] = 8'h08; fb[flen+1] = 0; fb[flen+2] = 0; fb[flen+3] = 0; fb[flen+4] = vni[23:16]; fb[flen+5] = vni[15:8]; fb[flen+6] = vni[7:0]; fb[flen+7] = 0; flen = flen + 8;
+        for (i = 0; i < 6; i = i + 1) begin fb[flen+i] = idst[8*(5-i) +: 8]; fb[flen+6+i] = 8'h11; end
+        fb[flen+12] = iet[15:8]; fb[flen+13] = iet[7:0]; flen = flen + 14;
+    end endtask
+    // expectation queue: side, en_x, en_h, dx(172), dh(172) (len checked against flen)
+    reg [1+1+1+172+172+16-1:0] expq [0:255]; integer eqw = 0, eqr_n = 0, eqr_q = 0; integer nerr = 0, nchk = 0;
+    function [171:0] D; input [3:0] act; input [11:0] vid; input [2:0] pcp; input [23:0] vni; input [47:0] dmac; input [31:0] rip; input [47:0] rmac; input dcp;
+        D = {dcp, rmac, rip, dmac, vni, pcp, vid, act}; endfunction
+    localparam [171:0] NONE = 172'd0;
+    task send; input side; input ex; input eh; input [171:0] dx; input [171:0] dh; integer pos, m; begin
+        pad(flen < 64 ? 64 : flen);
+        expq[eqw] = {side, ex, eh, dx, dh, flen[15:0]}; eqw = eqw + 1;
+        pos = 0; @(negedge clk); cur_side = side;
+        while (pos < flen) begin
+            iv = 1; isop = (pos == 0); ieop = (flen - pos <= 32); ilb = ieop ? flen - pos : 32;
+            for (m = 0; m < 32; m = m + 1) id[8*m +: 8] = (pos + m < flen) ? fb[pos + m] : 8'h00;
+            @(negedge clk); pos = pos + 32;
+        end
+        iv = 0; repeat ($random & 3) @(negedge clk);
+    end endtask
+    integer ei;
+    task check; input side; input ex; input eh; input [185:0] dx; input [185:0] dh; input [13:0] len; reg [1+1+1+172+172+16-1:0] e; begin
+        // find the next expectation for this side
+        ei = side ? eqr_n : eqr_q;
+        while (ei < eqw && expq[ei][362] != side) ei = ei + 1;
+        if (ei >= eqw) begin $display("unexpected frame on side %0d", side); nerr = nerr + 1; end
+        else begin
+            e = expq[ei]; nchk = nchk + 1;
+            if (ex !== e[361] || eh !== e[360]) begin nerr = nerr + 1; $display("case %0d side %s: en_x %b/%b en_h %b/%b", ei, side ? "N" : "Q", ex, e[361], eh, e[360]); end
+            if (ex && dx[171:0] !== e[359:188]) begin nerr = nerr + 1; $display("case %0d side %s: desc_x %h\n                    exp %h", ei, side ? "N" : "Q", dx[171:0], e[359:188]); end
+            if (eh && dh[171:0] !== e[187:16]) begin nerr = nerr + 1; $display("case %0d side %s: desc_h %h\n                    exp %h", ei, side ? "N" : "Q", dh[171:0], e[187:16]); end
+            if ((ex || eh) && dx[185:172] !== e[13:0]) begin nerr = nerr + 1; $display("case %0d: len %0d exp %0d", ei, dx[185:172], e[15:0]); end
+            if (side) eqr_n = ei + 1; else eqr_q = ei + 1;
+        end
+    end endtask
+    always @(posedge clk) begin
+        if (ovn && oeopn) check(1, enxn, enhn, dxn, dhn, dxn[185:172]);
+        if (ovq && oeopq) check(0, enxq, enhq, dxq, dhq, dxq[185:172]);
+    end
+    initial begin
+        repeat (3) @(negedge clk);
+        set_vlan(100, 1, 0, 1, 0, 1, 24'd10100, SVI100);
+        set_vlan(200, 1, 0, 1, 0, 1, 24'd10200, SVI200);
+        set_vtep(0, VTIP, VTM);
+        set_mac(100, MA1, 1, 0, 0); set_mac(100, MB1, 0, 0, 100);
+        set_nh(0, 0, 0, 0, 0, 0); set_nh(1, 1, 200, MC2, 0, 0); set_nh(2, 2, 0, MDD, 0, 24'd20001); set_nh(3, 3, 0, 0, 0, 0);
+        set_route(1, 32'hC0A85200, 24, 1); set_route(1, 32'h0A000000, 8, 2); set_route(1, 32'h0A010000, 16, 3); set_def(1, 0);
+        set_vni(24'd10100, 0, 100, 0); set_vni(24'd20001, 1, 0, 1);
+        repeat (4) @(negedge clk);
+        // ---- N side (the Q instance sees the same frames but its expectations are queued separately: side bit) ----
+        eth(MA1, MB1, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40);           send(1, 1, 0, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), NONE);   // 0 L2 remote
+        eth(MB1, MA1, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40);           send(1, 0, 1, NONE, D(0, 0, 0, 0, 0, 0, 0, 0));                 // 1 L2 local reflect
+        eth(48'h000000000099, MB1, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 1, 0, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), NONE); // 2 unknown -> flood
+        eth(48'hFFFFFFFFFFFF, MB1, 100, 16'h0806); pad(64);                   send(1, 1, 1, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), D(3, 4000, 0, 0, 0, 0, 0, 0)); // 3 bcast
+        eth(GW, MB1, 100, 16'h0800); ip4(32'hC0A85205, 64, 6, 40);            send(1, 0, 1, NONE, D(7, 200, 0, 0, MC2, 0, 0, 0));             // 4 route local
+        eth(GW, MB1, 100, 16'h0800); ip4(32'h0A050505, 64, 6, 40);            send(1, 1, 0, D(8, 0, 0, 24'd20001, MDD, VTIP, VTM, 0), NONE);  // 5 route L3VNI
+        eth(GW, MB1, 100, 16'h0800); ip4(32'h0A010203, 64, 6, 40);            send(1, 0, 0, NONE, NONE);                                       // 6 route drop
+        eth(GW, MB1, 100, 16'h0800); ip4(SVI100, 64, 6, 40);                  send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));              // 7 to SVI -> punt
+        eth(GW, MB1, 100, 16'h0800); ip4(32'h08080808, 64, 6, 40);            send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));              // 8 default -> punt
+        eth(GW, MB1, 100, 16'h0800); ip4(32'hC0A85205, 1, 6, 40);             send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));              // 9 ttl 1
+        eth(GW, MB1, 100, 16'h0806); pad(64);                                 send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));              // 10 ARP to gw
+        eth(MB1, GW, 4000, 16'h8100); fb[flen] = 0; fb[flen+1] = 100; fb[flen+2] = 8; fb[flen+3] = 0; flen = flen + 4; pad(64);
+                                                                              send(1, 0, 1, NONE, D(4, 0, 0, 0, 0, 0, 0, 0));                 // 11 inject inner
+        eth(VTM, GW, 4000, 16'h0806); pad(64);                                send(1, 1, 0, D(4, 0, 0, 0, 0, 0, 0, 0), NONE);                 // 12 inject underlay
+        eth(MA1, MB1, 300, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40);           send(1, 0, 0, NONE, NONE);                                       // 13 no VLAN
+        // ---- Q side ----
+        vxlan(MYIP, 4789, 24'd10100, MB1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40); send(0, 1, 0, D(6, 100, 0, 0, 0, 0, 0, 0), NONE);          // 14 decap to vlan
+        vxlan(MYIP, 4789, 24'd10100, MA1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40); send(0, 0, 0, NONE, NONE);                                 // 15 split horizon
+        vxlan(MYIP, 4789, 24'd10100, GW, 16'h0800); ip4(32'hC0A85205, 64, 6, 40);  send(0, 1, 0, D(7, 200, 0, 0, MC2, 0, 0, 1), NONE);        // 16 decap+route
+        vxlan(MYIP, 4789, 24'd10100, GW, 16'h0800); ip4(SVI100, 64, 6, 40);        send(0, 1, 0, D(9, 100, 0, 0, 0, 0, 0, 0), NONE);          // 17 to SVI
+        vxlan(MYIP, 4789, 24'd20001, GW, 16'h0800); ip4(32'hC0A85207, 64, 6, 40);  send(0, 1, 0, D(7, 200, 0, 0, MC2, 0, 0, 1), NONE);        // 18 L3VNI local
+        vxlan(MYIP, 4789, 24'd20001, GW, 16'h0800); ip4(32'h0A050505, 64, 6, 40);  send(0, 1, 0, D(3, 4000, 0, 0, 0, 0, 0, 0), NONE);         // 19 L3VNI remote -> raw punt
+        vxlan(MYIP, 4789, 24'd99, MB1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40);    send(0, 0, 0, NONE, NONE);                                 // 20 unknown VNI
+        eth(48'hFFFFFFFFFFFF, VTM, 0, 16'h0806); pad(64);                          send(0, 1, 0, D(3, 4000, 0, 0, 0, 0, 0, 0), NONE);         // 21 ARP underlay
+        vxlan(32'hC0A85A09, 4789, 24'd10100, MB1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40); send(0, 1, 0, D(3, 4000, 0, 0, 0, 0, 0, 0), NONE); // 22 other VTEP
+        vxlan(MYIP, 4789, 24'd10100, 48'hFFFFFFFFFFFF, 16'h0806); pad(100);       send(0, 1, 0, D(6, 100, 0, 0, 0, 0, 0, 0), NONE);           // 23 bcast from fabric
+        repeat (60) @(negedge clk);
+        fwd_en = 0; eth(MA1, MB1, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 1, 0, D(0, 0, 0, 0, 0, 0, 0, 0), NONE); send(0, 1, 0, D(0, 0, 0, 0, 0, 0, 0, 0), NONE);
+        repeat (60) @(negedge clk);
+        $display("checked %0d errors %0d | N: punt %0d inject %0d flood %0d l2 %0d l3 %0d drop %0d dcp %0d miss %0d under %0d", nchk, nerr, cn[0], cn[1], cn[2], cn[3], cn[4], cn[5], cn[6], cn[7], cn[8] >> 16);
+        $display("Q: punt %0d inject %0d flood %0d l2 %0d l3 %0d drop %0d dcp %0d miss %0d under %0d", cq[0], cq[1], cq[2], cq[3], cq[4], cq[5], cq[6], cq[7], cq[8] >> 16);
+        if (nerr == 0 && nchk == 26) $display("PASS"); else $display("FAIL");
+        $finish;
+    end
+endmodule
