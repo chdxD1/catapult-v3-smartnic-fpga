@@ -1,0 +1,22 @@
+# Quartus / Platform Designer build output
+**/db/
+**/incremental_db/
+**/output_files/
+**/qdb/
+**/tmp-clearbox/
+**/.qsys_edit/
+**/*_sys/
+**/*_sys.qsys
+*.qws
+*.sof
+*.svf
+*.rpt
+*.summary
+*.log
+build.out
+# simulation
+*.vvp
+# python
+__pycache__/
+# per-build selectors written by Tools/build.sh
+*.variant

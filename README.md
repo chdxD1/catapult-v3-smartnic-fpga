@@ -1,0 +1,59 @@
+## Project overview
+This repository builds on [tow3rs/catapult-v3-smartnic-re](https://github.com/tow3rs/catapult-v3-smartnic-re), which documents the Microsoft Catapult v3 SmartNICs (pinouts, BOM, datasheets, first Quartus projects). Everything about the board itself is there and is not repeated here.
+
+We work with the PCI Express variant, codename `Longs Peak` (Arria 10 GX, ConnectX-4 Lx, one QSFP+ cage, two x8 PCIe Gen3 interfaces on the edge connector, a third x8 for the NIC on an OCuLink connector). The focus is different from the reference repo: instead of characterising the hardware we try to turn the card into a usable **bump-in-the-wire network function** between the host NIC and the QSFP port, with our own bitstreams, host tools and a small Linux driver.
+
+What this means in practice:
+- the FPGA is a PCIe endpoint for control only (no DMA engine); the ConnectX-4 Lx stays the host-facing NIC, so VFs, offloads and the kernel's network stack come for free
+- the FPGA sits between the NIC's Ethernet lanes and the QSFP port and forwards frames in both directions
+- on top of that transparent relay we want to add a VLAN-aware forwarding plane: packet classification, a lookup table for routes/MACs, policy and mirroring rules, and a punt path to the host for everything the FPGA does not handle itself
+
+## What works
+| piece | project | notes |
+|---|---|---|
+| LEDs, JTAG flow | `blinky` | load over the on-board FT232H with OpenOCD (no Quartus programmer needed) |
+| PCIe endpoint, BAR0 register map | `pcie_leds` | Arria 10 PCIe hard IP (Avalon-MM), Gen3 x4 on the first edge interface |
+| Sensors over I2C, die temperature | `telemetry` | TMP411, LM25066, MP2958, retimer and QSFP module over the two I2C buses |
+| Configuration flash read-out | `flashdump` | dump of the factory image for safekeeping |
+| QSFP: hard 10GBASE-R PCS per lane | `qsfp40` | loopback through the retimer |
+| QSFP: soft 40GBASE-R PCS with alignment markers | `qsfp40am` | **40 GbE link with a ConnectX-3 Pro over a passive DAC**, frames decoded |
+| NIC lanes: listener and PRBS | `niclisten`, `nicprbs`, `nicprbs50` | lane mapping, polarity and bit error rate against the ConnectX-4 Lx in `mstlink` test mode |
+| NIC lanes: the same soft PCS at 12.890625 Gb/s | `qsfp40am` revision `nic40am` | **the ConnectX-4 Lx links up at 50GbE** (`enp…` carrier, frames decoded) |
+| Bump-in-the-wire | `bitw` | both PCS back to back with a frame store-and-forward FIFO; host ↔ NIC ↔ FPGA ↔ QSFP ↔ second NIC is a transparent L2 wire (ping, 20+ Gb/s TCP, zero drops / CRC errors); the MAC-level version (`mac40.v`: FCS check and regeneration, PAUSE termination and generation) is simulated end to end in `bitw/sim` |
+
+## Findings that are not in the reference repo
+- **The NIC side is Mellanox 50GBASE-KR4 = 40GBASE-R at 12.890625 Gb/s per lane.** `mstconfig` names the firmware "Longs Peak - ConnectX-4 Lx EN 50GE (4X12.89) 1P to FPGA"; it offers only that mode (`PTYS` bit 19), forced, no FEC, no auto-negotiation, no link training. The 40GBASE-R PCS (64b/66b, one scrambler over the four lanes, Clause 82 markers every 16384 blocks) at 12.89 Gb/s makes the NIC declare link up.
+- **The NIC transmits nothing until it sees a signal on its own receiver.** With the FPGA lanes silent the port sits in `Polling / ETH_AN_FSM_ABILITY_DETECT` forever; any 12.89 Gb/s signal (even PRBS) wakes its transmitter, a valid PCS stream links.
+- **NIC lane n is FPGA lane n** on the pins given in the reference pinout, with one correction: `TX_CH2n` is **A36**, not A38. Serial order is bit 0 of each 64-bit word first; the NIC's PRBS31 is the inverted (ITU) sequence.
+- **Quartus refuses 12.89 Gb/s on the N4 speed grade** the card identifies as (`10AX115N4F40E3SG`): the PMA model stops at 12.5 Gb/s. The designs that need it are compiled for `10AX115N2F40E2SG`, the same die one transceiver grade up (the board obviously runs it). Timing models are then one fabric grade optimistic, so keep real slack.
+- **Transceiver banks:** NIC lanes and Y6 are bank 1J, QSFP lanes and Y5 bank 1G, PCIe #1 bank 1C. Each NIC `TX_CHn/RX_CHn` pair is one duplex channel.
+- **QSFP side with a ConnectX-3 Pro and a passive CR4 cable:** the CX-3 only honours forced 40G without auto-negotiation when it can read the cable's EEPROM; with a badly seated plug it runs Clause 73 pages on lane 0 and never links. Reading that EEPROM from the FPGA over bus 1 can wedge the Avalon I2C master until the module is re-plugged (the NIC's own module I2C is on the same bus).
+- **The retimer configuration is volatile.** The DS250DF810 comes up at 25.78 Gb/s after every power cycle; set 10.3125 over I2C (`qsfp40am.py`/`bitw.py --retimer-rate`) before expecting anything on the QSFP side. Channels 0–3 are FPGA → QSFP, 4–7 QSFP → FPGA.
+- **Hardware block sync and gearbox of the Enhanced PCS hide everything until lock;** the soft 64:66 gearbox + block synchroniser in fabric was easier to debug and is what all 40G designs use. Any setup miss on the PCIe `coreclkout` domain is a functional bug (BAR reads hang), hence the 128-bit pipelined bridge behind the hard IP and the 100 MHz clock-crossing bridge for the register slaves.
+- The relay forwards PAUSE frames transparently, so end-to-end flow control between the two NICs already works through the card; the MAC version terminates them per link and generates PAUSE from the FIFO level instead.
+
+## Connecting the NIC
+The ConnectX-4 Lx's PCIe x8 leaves the card on the OCuLink connector, which is the 8i (80-pin) variant. We bring it to the host with an [OCuLink 8i to 2x OCuLink 4i cable](https://www.amazon.de/dp/B0GSZKGSW6) and an [M.2 NVMe to OCuLink 4i host adapter](https://www.amazon.de/dp/B0BMPZDBWD) in an M.2 slot: the NIC then links at Gen3 x4, which is plenty for control traffic and the tests here. The NIC's SR-IOV VF BARs are large; enable above-4G decoding in the BIOS before using VFs.
+
+## Layout
+- `Projects/` one directory per bitstream: Verilog top level, `*_sys.tcl` (Platform Designer system as a script, with the register map in its header), `.qsf` pins, `.sdc`. `bitw/` also has the reusable PCS (`pcs40.v`) and MAC (`mac40.v`) modules, the generated CRC (`gen/`) and iverilog testbenches (`sim/`).
+- `Tools/` host side: build and JTAG programming scripts, one Python tool per bitstream, the end-to-end traffic test. See `Tools/README.md`.
+- `Driver/` a small kernel module that binds to our endpoint (PCI `1172:ca7a`, subsystem ID = bitstream), exposes the Avalon I2C masters as `/dev/i2c-N` and the temperatures as hwmon, so `sensors` and `i2cdetect` just work.
+
+## Build and program
+Quartus Prime Standard 25.1 (the Arria 10 GX 1150 needs a licence). `Tools/build.sh <project> [revision]` regenerates the Platform Designer system from the `.tcl` when it changed and compiles; `Tools/program.sh <sof>` converts to SVF, removes the PCIe device, loads over JTAG with the system OpenOCD and rescans the bus. The designs contain an internal power-on reset for the PCIe hard IP, so no reboot is needed between loads. Compile times are 6 to 25 minutes depending on the project.
+
+## TODO
+- VLAN parsing and a context map (port + VLAN → VRF / L2 domain) on the NIC side
+- punt channel to a control VF with a double VLAN tag, so a container with FRR can answer ARP/ND and run BGP while the FPGA forwards
+- one lookup table for IP longest-prefix and MAC matches, next-hop table, policy routing and mirroring rules
+- VXLAN encapsulation towards the QSFP side
+- second PCIe interface and the DDR4 channels
+
+## External resources
+- [tow3rs/catapult-v3-smartnic-re](https://github.com/tow3rs/catapult-v3-smartnic-re) – the hardware documentation this work stands on
+- Intel Arria 10 Transceiver PHY User Guide, Avalon-MM PCIe Hard IP User Guide
+- NVIDIA mstflint (`mstconfig`, `mstlink`, `mstreg`) for everything on the ConnectX side
+
+## Disclaimer
+Hobby project, no affiliation with Microsoft, Intel/Altera or NVIDIA/Mellanox. Everything here was found by poking at the hardware; use at your own risk.

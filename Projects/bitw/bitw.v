@@ -1,0 +1,273 @@
+// bitw: bump-in-the-wire. Two soft 40GBASE-R PCS (pcs40.v) with a MAC layer (mac40.v) back to back: side N = ConnectX-4 Lx lanes at 12.890625 Gb/s
+// (Mellanox 50GBASE-KR4), side Q = QSFP lanes at 10.3125 Gb/s (40GBASE-R). Frames received on one side are relayed to
+// the other through a store-and-forward FIFO (whole frames, 32-byte groups); idles and faults are regenerated locally.
+// PCIe Gen3 x4 endpoint for control (1172:ca7a subsystem 000A), sensors as in qsfp40am. Register map in bitw_sys.tcl.
+module bitw (
+    input  wire       clk_u59,
+    input  wire       clk_pcie1,
+    input  wire       pcie1_perstn,
+    input  wire [3:0] pcie1_rx,
+    output wire [3:0] pcie1_tx,
+    input  wire       clk_y5,        // 644.53125 MHz, QSFP side
+    input  wire [3:0] qsfp_rx,
+    output wire [3:0] qsfp_tx,
+    input  wire       clk_y6,        // 644.53125 MHz, NIC side
+    input  wire [3:0] mell_rx,
+    output wire [3:0] mell_tx,
+    inout  wire       sda_ch1,
+    inout  wire       scl_ch1,
+    inout  wire       sda_ch2,
+    inout  wire       scl_ch2,
+    input  wire       modprsl,
+    output wire [8:0] leds
+);
+    // ---------------- housekeeping (as qsfp40am) ----------------
+    wire [8:0]  leds_pio;
+    wire [31:0] scratch_unused;
+    wire [1:0]  currentspeed;
+    wire [3:0]  lane_act;
+    wire [4:0]  ltssmstate;
+    wire        dlup, derr_rpl, derr_cor_ext_rpl, derr_cor_ext_rcv;
+    wire [31:0] status = {17'd0, derr_cor_ext_rcv, derr_cor_ext_rpl, derr_rpl, dlup, ltssmstate, lane_act, currentspeed};
+    reg  [31:0] uptime  = 32'd0;
+    reg  [26:0] prescale = 27'd0;
+    reg         sec_tick = 1'b0;
+    reg  [26:0] hb = 27'd0;
+    reg  [19:0] por_cnt = 20'd0;
+    wire        npor = por_cnt[19];
+    always @(posedge clk_u59) if (!por_cnt[19]) por_cnt <= por_cnt + 20'd1;
+    always @(posedge clk_u59) begin
+        hb <= hb + 27'd1;
+        sec_tick <= (prescale == 27'd99_999_999);
+        if (prescale == 27'd99_999_999) begin prescale <= 27'd0; uptime <= uptime + 32'd1; end
+        else prescale <= prescale + 27'd1;
+    end
+    wire sda1_oe, scl1_oe, sda2_oe, scl2_oe;
+    assign sda_ch1 = sda1_oe ? 1'b0 : 1'bz;
+    assign scl_ch1 = scl1_oe ? 1'b0 : 1'bz;
+    assign sda_ch2 = sda2_oe ? 1'b0 : 1'bz;
+    assign scl_ch2 = scl2_oe ? 1'b0 : 1'bz;
+    wire        tsd_eoc;
+    wire [9:0]  tsd_tempout;
+    reg  [2:0]  eoc_sync = 3'b000;
+    reg  [9:0]  temp_q   = 10'd0;
+    reg  [15:0] eoc_cnt  = 16'd0;
+    always @(posedge clk_u59) begin
+        eoc_sync <= {eoc_sync[1:0], tsd_eoc};
+        if (eoc_sync[1] & ~eoc_sync[2]) begin temp_q <= tsd_tempout; eoc_cnt <= eoc_cnt + 16'd1; end
+    end
+    wire [31:0] temp_word = {eoc_cnt, 6'd0, temp_q};
+
+    // ---------------- per-side signals (index 0 = N/NIC, 1 = Q/QSFP) ----------------
+    wire [31:0]  lctl   [0:1];
+    wire [3:0]   ltr [0:1], ltd [0:1], rxrdy [0:1], txrdy [0:1], dvalid [0:1], arst [0:1], drst [0:1], tarst [0:1], tdrst [0:1], rx_calbusy [0:1], tx_calbusy [0:1];
+    wire         pll_locked [0:1], pll_cal_busy [0:1], pll_powerdown [0:1];
+    wire [3:0]   rxclk [0:1], txclk [0:1];
+    wire [127:0] rxd [0:1][0:3];
+    wire [19:0]  rxc [0:1][0:3];
+    wire [63:0]  txd [0:1][0:3];
+    wire [3:0]   cap_done [0:1];
+    wire [31:0]  freq [0:1][0:3], cnt_am [0:1][0:3], cnt_bad [0:1][0:3], cnt_blk [0:1][0:3];
+    wire [9:0]   cap_addr [0:1][0:3];
+    wire [127:0] cap_data [0:1][0:3];
+    wire [3:0]   cap_wr [0:1];
+    wire [3:0]   blk [0:1];
+    wire         aligned [0:1];
+    wire [7:0]   lanemap [0:1];
+    wire [31:0]  n_loss [0:1], n_amg [0:1], n_txg [0:1];
+    wire [31:0]  rx_f [0:1], rx_crc [0:1], rx_ctrl [0:1], rx_short [0:1];   // rx_mac of side s
+    wire [31:0]  f_in [0:1], f_drop [0:1], f_lvl [0:1], f_out [0:1];        // fw_fifo written by side s's RX (read by the other TX)
+    wire [31:0]  tx_f [0:1], tx_pz [0:1];                                    // tx_mac of side s
+    reg  [1:0]   sync_xrst [0:1];
+    wire         xcvr_reset [0:1];
+    wire [31:0]  lstat [0:1];
+    // groups and frame words between the sides
+    wire         gv [0:1];
+    wire [263:0] gd [0:1];
+    wire         sv [0:1];
+    wire [263:0] sd [0:1];
+    wire         sp [0:1];
+    wire         fv [0:1], fsop [0:1], feop [0:1], ferr [0:1];       // rx_mac output of side s
+    wire [5:0]   flb [0:1];
+    wire [255:0] fd [0:1];
+    wire         ov [0:1], osop [0:1], oeop [0:1], oerr [0:1], ordy [0:1];   // input of side s's tx_mac (from the other side's FIFO)
+    wire [5:0]   olb [0:1];
+    wire [255:0] od [0:1];
+    wire         pz_req [0:1];
+    wire [15:0]  pz_q [0:1];
+
+    genvar s, i;
+    generate for (s = 0; s < 2; s = s + 1) begin : side
+        initial sync_xrst[s] = 2'b00;
+        always @(posedge clk_u59) sync_xrst[s] <= {sync_xrst[s][0], lctl[s][14]};
+        assign xcvr_reset[s] = ~npor | sync_xrst[s][1];
+        assign lstat[s] = {(s == 1) ? modprsl : 1'b0, aligned[s], pll_cal_busy[s], pll_locked[s], txrdy[s], cap_done[s], 4'd0, rxrdy[s], blk[s], ltd[s], ltr[s]};
+        // TX
+        pcs_tx tx (.clk(txclk[s][0]), .no_am(lctl[s][16]), .txinv(lctl[s][3:0]), .src_valid(sv[s]), .src_data(sd[s]), .src_pop(sp[s]),
+                   .txd0(txd[s][0]), .txd1(txd[s][1]), .txd2(txd[s][2]), .txd3(txd[s][3]), .n_groups(n_txg[s]));
+        tx_mac txm (.clk(txclk[s][0]), .iv(ov[s]), .isop(osop[s]), .ieop(oeop[s]), .ierr(oerr[s]), .ilb(olb[s]), .id(od[s]), .irdy(ordy[s]),
+                    .pause_req(pz_req[s]), .pause_quanta(pz_q[s]), .src_mac(48'h02CA7A000000 | (s + 1)),
+                    .gv(sv[s]), .gd(sd[s]), .gpop(sp[s]), .clr(lctl[s][17]), .n_frames(tx_f[s]), .n_pause(tx_pz[s]));
+        // RX lanes + capture
+        wire [3:0]   lval, lam, llock;
+        wire [263:0] lblk;
+        wire [7:0]   lml;
+        for (i = 0; i < 4; i = i + 1) begin : lane
+            pcs_rx_lane rl (.clk(rxclk[s][i]), .rxd(rxd[s][i][63:0]), .rxinv(lctl[s][28 + i]), .rxswap(lctl[s][26]), .clr(lctl[s][17]),
+                            .bval(lval[i]), .blk(lblk[66*i +: 66]), .is_am(lam[i]), .am_lane(lml[2*i +: 2]), .lock(llock[i]),
+                            .cnt_am(cnt_am[s][i]), .cnt_bad(cnt_bad[s][i]), .cnt_blk(cnt_blk[s][i]));
+            reg [2:0]   sync_arm = 3'd0;
+            reg [1:0]   sync_trig = 2'd0, sync_capall = 2'd0;
+            reg         capturing = 1'b0, waiting = 1'b0, done = 1'b0, wr = 1'b0;
+            reg [9:0]   waddr = 10'd0, wa_q = 10'd0;
+            reg [127:0] wdata = 128'd0;
+            reg [9:0]   fdiv = 10'd0;
+            always @(posedge rxclk[s][i]) begin
+                sync_arm <= {sync_arm[1:0], lctl[s][12]}; sync_trig <= {sync_trig[0], lctl[s][22]}; sync_capall <= {sync_capall[0], lctl[s][13]};
+                fdiv <= fdiv + 10'd1;
+                wr <= 1'b0;
+                if (sync_arm[1] ^ sync_arm[2]) begin
+                    capturing <= !sync_trig[1]; waiting <= sync_trig[1]; waddr <= 10'd0; done <= 1'b0;
+                end else begin
+                    if (waiting && lam[i]) begin waiting <= 1'b0; capturing <= 1'b1; end
+                    if ((capturing || (waiting && lam[i])) && (lval[i] || sync_capall[1])) begin
+                        wr <= 1'b1; wa_q <= waddr; waddr <= waddr + 10'd1;
+                        wdata <= {52'd0, 2'b00, lml[2*i +: 2], lam[i], lval[i], llock[i], lblk[66*i +: 66]};
+                        if (&waddr) begin capturing <= 1'b0; done <= 1'b1; end
+                    end
+                end
+            end
+            assign cap_wr[s][i] = wr; assign cap_addr[s][i] = wa_q; assign cap_data[s][i] = wdata; assign cap_done[s][i] = done;
+            reg [2:0]  sync_f = 3'd0;
+            reg [21:0] fcnt = 22'd0;
+            reg [31:0] fval = 32'd0;
+            always @(posedge clk_u59) begin
+                sync_f <= {sync_f[1:0], fdiv[9]};
+                if (sec_tick) begin fval <= {fcnt, 10'd0}; fcnt <= 22'd0; end
+                else if (sync_f[1] & ~sync_f[2]) fcnt <= fcnt + 22'd1;
+            end
+            assign freq[s][i] = fval;
+        end
+        assign blk[s] = llock;
+        pcs_rx_align al (.clk(rxclk[s][0]), .lclk(rxclk[s]), .lval(lval), .lblk(lblk), .lam(lam), .lamlane(lml), .llock(llock), .clr(lctl[s][17]),
+                         .gvalid(gv[s]), .gdata(gd[s]), .aligned(aligned[s]), .lanemap(lanemap[s]), .n_align_loss(n_loss[s]), .n_amgroups(n_amg[s]));
+        // this side's RX groups -> frames -> FIFO -> the other side's tx_mac
+        rx_mac rxm (.clk(rxclk[s][0]), .gvalid(gv[s]), .gdata(gd[s]), .clr(lctl[s][17]), .fv(fv[s]), .fd(fd[s]), .fsop(fsop[s]), .feop(feop[s]), .ferr(ferr[s]), .flb(flb[s]),
+                    .n_frames(rx_f[s]), .n_crc_err(rx_crc[s]), .n_ctrl(rx_ctrl[s]), .n_short(rx_short[s]));
+        fw_fifo ff (.wclk(rxclk[s][0]), .wclr(lctl[s][17]), .iv(fv[s]), .isop(fsop[s]), .ieop(feop[s]), .ierr(ferr[s]), .ilb(flb[s]), .id(fd[s]),
+                    .n_in(f_in[s]), .n_drop(f_drop[s]), .n_level(f_lvl[s]),
+                    .rclk(txclk[1 - s][0]), .rclr(lctl[1 - s][17]), .ov(ov[1 - s]), .osop(osop[1 - s]), .oeop(oeop[1 - s]), .oerr(oerr[1 - s]), .olb(olb[1 - s]), .od(od[1 - s]),
+                    .ordy(ordy[1 - s]), .n_out(f_out[s]));
+        // PAUSE towards this side's link partner when the FIFO it feeds runs full (lctl[23] disables)
+        reg         lvl_hi = 1'b0, lvl_lo = 1'b1;                 // rxclk domain
+        always @(posedge rxclk[s][0]) begin lvl_hi <= (f_lvl[s] > 32'd4096); lvl_lo <= (f_lvl[s] < 32'd2048); end
+        reg  [1:0]  sync_hi = 2'b00, sync_lo = 2'b11;             // -> txclk domain
+        reg         xoff = 1'b0, req = 1'b0;
+        reg  [15:0] quanta = 16'd0;
+        reg  [15:0] ptimer = 16'd0;                                // resend XOFF every 65536 tx cycles (~330 us) while above
+        always @(posedge txclk[s][0]) begin
+            sync_hi <= {sync_hi[0], lvl_hi}; sync_lo <= {sync_lo[0], lvl_lo};
+            req <= 1'b0;
+            ptimer <= ptimer + 16'd1;
+            if (lctl[s][23]) xoff <= 1'b0;
+            else if (sync_hi[1] && (!xoff || ptimer == 16'd0)) begin req <= 1'b1; quanta <= 16'hFFFF; xoff <= 1'b1; end
+            else if (xoff && sync_lo[1]) begin req <= 1'b1; quanta <= 16'd0; xoff <= 1'b0; end
+        end
+        assign pz_req[s] = req; assign pz_q[s] = quanta;
+    end endgenerate
+    assign leds = {hb[26], aligned[1], aligned[0], &blk[1], &blk[0], &ltd[1], &ltd[0], pll_locked[1], pll_locked[0]};
+
+    bitw_sys u_sys (
+        .pcie_refclk_clk      (clk_pcie1),
+        .slow_clk_clk         (clk_u59), .slow_reset_reset_n (npor),
+        .pcie_npor_npor       (npor),
+        .pcie_npor_pin_perst  (pcie1_perstn),
+        .pcie_serial_rx_in0   (pcie1_rx[0]), .pcie_serial_rx_in1 (pcie1_rx[1]),
+        .pcie_serial_rx_in2   (pcie1_rx[2]), .pcie_serial_rx_in3 (pcie1_rx[3]),
+        .pcie_serial_tx_out0  (pcie1_tx[0]), .pcie_serial_tx_out1 (pcie1_tx[1]),
+        .pcie_serial_tx_out2  (pcie1_tx[2]), .pcie_serial_tx_out3 (pcie1_tx[3]),
+        .pcie_ctrl_test_in    (32'h0000_0000),
+        .pcie_ctrl_simu_mode_pipe (1'b0),
+        .pcie_speed_currentspeed     (currentspeed),
+        .pcie_status_lane_act        (lane_act),
+        .pcie_status_ltssmstate      (ltssmstate),
+        .pcie_status_dlup            (dlup),
+        .pcie_status_derr_rpl        (derr_rpl),
+        .pcie_status_derr_cor_ext_rpl(derr_cor_ext_rpl),
+        .pcie_status_derr_cor_ext_rcv(derr_cor_ext_rcv),
+        .leds_export (leds_pio), .magic_export (32'hCA7A0001), .uptime_export (uptime), .scratch_export (scratch_unused), .status_export (status),
+        .temp_export (temp_word),
+        .i2c1_sda_in (sda_ch1), .i2c1_scl_in (scl_ch1), .i2c1_sda_oe (sda1_oe), .i2c1_scl_oe (scl1_oe),
+        .i2c_sda_in (sda_ch2), .i2c_scl_in (scl_ch2), .i2c_sda_oe (sda2_oe), .i2c_scl_oe (scl2_oe),
+        .tsd_ctl_corectl (1'b1), .tsd_rst_reset (1'b0), .tsd_eoc_eoc (tsd_eoc), .tsd_temp_tempout (tsd_tempout),
+        // side N registers
+        .nlctl_export (lctl[0]), .nlstat_export (lstat[0]),
+        .nfreq0_export (freq[0][0]), .nfreq1_export (freq[0][1]), .nfreq2_export (freq[0][2]), .nfreq3_export (freq[0][3]),
+        .nam0_export (cnt_am[0][0]), .nam1_export (cnt_am[0][1]), .nam2_export (cnt_am[0][2]), .nam3_export (cnt_am[0][3]),
+        .nbad0_export (cnt_bad[0][0]), .nbad1_export (cnt_bad[0][1]), .nbad2_export (cnt_bad[0][2]), .nbad3_export (cnt_bad[0][3]),
+        .nblk0_export (cnt_blk[0][0]), .nblk1_export (cnt_blk[0][1]), .nblk2_export (cnt_blk[0][2]), .nblk3_export (cnt_blk[0][3]),
+        .nalign_export ({lanemap[0], n_loss[0][23:0]}), .namg_export (n_amg[0]),
+        .nrxf_export (rx_f[0]), .nrxcrc_export (rx_crc[0]), .nrxctrl_export (rx_ctrl[0]), .nrxshort_export (rx_short[0]),
+        .nfin_export (f_in[0]), .nfdrop_export (f_drop[0]), .nflvl_export (f_lvl[0]), .nfout_export (f_out[0]), .ntxf_export (tx_f[0]), .ntxpz_export (tx_pz[0]), .ntxg_export (n_txg[0]),
+        // side Q registers
+        .qlctl_export (lctl[1]), .qlstat_export (lstat[1]),
+        .qfreq0_export (freq[1][0]), .qfreq1_export (freq[1][1]), .qfreq2_export (freq[1][2]), .qfreq3_export (freq[1][3]),
+        .qam0_export (cnt_am[1][0]), .qam1_export (cnt_am[1][1]), .qam2_export (cnt_am[1][2]), .qam3_export (cnt_am[1][3]),
+        .qbad0_export (cnt_bad[1][0]), .qbad1_export (cnt_bad[1][1]), .qbad2_export (cnt_bad[1][2]), .qbad3_export (cnt_bad[1][3]),
+        .qblk0_export (cnt_blk[1][0]), .qblk1_export (cnt_blk[1][1]), .qblk2_export (cnt_blk[1][2]), .qblk3_export (cnt_blk[1][3]),
+        .qalign_export ({lanemap[1], n_loss[1][23:0]}), .qamg_export (n_amg[1]),
+        .qrxf_export (rx_f[1]), .qrxcrc_export (rx_crc[1]), .qrxctrl_export (rx_ctrl[1]), .qrxshort_export (rx_short[1]),
+        .qfin_export (f_in[1]), .qfdrop_export (f_drop[1]), .qflvl_export (f_lvl[1]), .qfout_export (f_out[1]), .qtxf_export (tx_f[1]), .qtxpz_export (tx_pz[1]), .qtxg_export (n_txg[1]),
+        // capture RAMs
+        .capn0_clk2_clk (rxclk[0][0]), .capn0_reset2_reset (1'b0), .capn0_reset2_reset_req (1'b0), .capn0_s2_address (cap_addr[0][0]), .capn0_s2_chipselect (cap_wr[0][0]), .capn0_s2_clken (1'b1), .capn0_s2_write (cap_wr[0][0]), .capn0_s2_writedata (cap_data[0][0]), .capn0_s2_byteenable (16'hFFFF), .capn0_s2_readdata (),
+        .capn1_clk2_clk (rxclk[0][1]), .capn1_reset2_reset (1'b0), .capn1_reset2_reset_req (1'b0), .capn1_s2_address (cap_addr[0][1]), .capn1_s2_chipselect (cap_wr[0][1]), .capn1_s2_clken (1'b1), .capn1_s2_write (cap_wr[0][1]), .capn1_s2_writedata (cap_data[0][1]), .capn1_s2_byteenable (16'hFFFF), .capn1_s2_readdata (),
+        .capn2_clk2_clk (rxclk[0][2]), .capn2_reset2_reset (1'b0), .capn2_reset2_reset_req (1'b0), .capn2_s2_address (cap_addr[0][2]), .capn2_s2_chipselect (cap_wr[0][2]), .capn2_s2_clken (1'b1), .capn2_s2_write (cap_wr[0][2]), .capn2_s2_writedata (cap_data[0][2]), .capn2_s2_byteenable (16'hFFFF), .capn2_s2_readdata (),
+        .capn3_clk2_clk (rxclk[0][3]), .capn3_reset2_reset (1'b0), .capn3_reset2_reset_req (1'b0), .capn3_s2_address (cap_addr[0][3]), .capn3_s2_chipselect (cap_wr[0][3]), .capn3_s2_clken (1'b1), .capn3_s2_write (cap_wr[0][3]), .capn3_s2_writedata (cap_data[0][3]), .capn3_s2_byteenable (16'hFFFF), .capn3_s2_readdata (),
+        .capq0_clk2_clk (rxclk[1][0]), .capq0_reset2_reset (1'b0), .capq0_reset2_reset_req (1'b0), .capq0_s2_address (cap_addr[1][0]), .capq0_s2_chipselect (cap_wr[1][0]), .capq0_s2_clken (1'b1), .capq0_s2_write (cap_wr[1][0]), .capq0_s2_writedata (cap_data[1][0]), .capq0_s2_byteenable (16'hFFFF), .capq0_s2_readdata (),
+        .capq1_clk2_clk (rxclk[1][1]), .capq1_reset2_reset (1'b0), .capq1_reset2_reset_req (1'b0), .capq1_s2_address (cap_addr[1][1]), .capq1_s2_chipselect (cap_wr[1][1]), .capq1_s2_clken (1'b1), .capq1_s2_write (cap_wr[1][1]), .capq1_s2_writedata (cap_data[1][1]), .capq1_s2_byteenable (16'hFFFF), .capq1_s2_readdata (),
+        .capq2_clk2_clk (rxclk[1][2]), .capq2_reset2_reset (1'b0), .capq2_reset2_reset_req (1'b0), .capq2_s2_address (cap_addr[1][2]), .capq2_s2_chipselect (cap_wr[1][2]), .capq2_s2_clken (1'b1), .capq2_s2_write (cap_wr[1][2]), .capq2_s2_writedata (cap_data[1][2]), .capq2_s2_byteenable (16'hFFFF), .capq2_s2_readdata (),
+        .capq3_clk2_clk (rxclk[1][3]), .capq3_reset2_reset (1'b0), .capq3_reset2_reset_req (1'b0), .capq3_s2_address (cap_addr[1][3]), .capq3_s2_chipselect (cap_wr[1][3]), .capq3_s2_clken (1'b1), .capq3_s2_write (cap_wr[1][3]), .capq3_s2_writedata (cap_data[1][3]), .capq3_s2_byteenable (16'hFFFF), .capq3_s2_readdata (),
+        // PLLs + reset controllers
+        .plln_pll_refclk0_clk (clk_y6), .plln_pll_powerdown_pll_powerdown (pll_powerdown[0]), .plln_pll_locked_pll_locked (pll_locked[0]), .plln_pll_cal_busy_pll_cal_busy (pll_cal_busy[0]),
+        .pllq_pll_refclk0_clk (clk_y5), .pllq_pll_powerdown_pll_powerdown (pll_powerdown[1]), .pllq_pll_locked_pll_locked (pll_locked[1]), .pllq_pll_cal_busy_pll_cal_busy (pll_cal_busy[1]),
+        .rstn_clock_clk (clk_u59), .rstn_reset_reset (xcvr_reset[0]), .rstn_pll_select_pll_select (4'd0),
+        .rstn_pll_powerdown_pll_powerdown (pll_powerdown[0]), .rstn_pll_locked_pll_locked (pll_locked[0]), .rstn_pll_cal_busy_pll_cal_busy (pll_cal_busy[0]),
+        .rstn_rx_analogreset_rx_analogreset (arst[0]), .rstn_rx_digitalreset_rx_digitalreset (drst[0]), .rstn_rx_cal_busy_rx_cal_busy (rx_calbusy[0]),
+        .rstn_rx_is_lockedtodata_rx_is_lockedtodata (ltd[0]), .rstn_rx_ready_rx_ready (rxrdy[0]),
+        .rstn_tx_analogreset_tx_analogreset (tarst[0]), .rstn_tx_digitalreset_tx_digitalreset (tdrst[0]), .rstn_tx_cal_busy_tx_cal_busy (tx_calbusy[0]), .rstn_tx_ready_tx_ready (txrdy[0]),
+        .rstq_clock_clk (clk_u59), .rstq_reset_reset (xcvr_reset[1]), .rstq_pll_select_pll_select (4'd0),
+        .rstq_pll_powerdown_pll_powerdown (pll_powerdown[1]), .rstq_pll_locked_pll_locked (pll_locked[1]), .rstq_pll_cal_busy_pll_cal_busy (pll_cal_busy[1]),
+        .rstq_rx_analogreset_rx_analogreset (arst[1]), .rstq_rx_digitalreset_rx_digitalreset (drst[1]), .rstq_rx_cal_busy_rx_cal_busy (rx_calbusy[1]),
+        .rstq_rx_is_lockedtodata_rx_is_lockedtodata (ltd[1]), .rstq_rx_ready_rx_ready (rxrdy[1]),
+        .rstq_tx_analogreset_tx_analogreset (tarst[1]), .rstq_tx_digitalreset_tx_digitalreset (tdrst[1]), .rstq_tx_cal_busy_tx_cal_busy (tx_calbusy[1]), .rstq_tx_ready_tx_ready (txrdy[1]),
+        // PHY N (NIC lanes)
+        .phyn_rx_cdr_refclk0_clk (clk_y6),
+        `define PHYPORTS(P, S, RXS, TXS) \
+        .P``_rx_serial_data_ch0_rx_serial_data (RXS[0]), .P``_rx_serial_data_ch1_rx_serial_data (RXS[1]), .P``_rx_serial_data_ch2_rx_serial_data (RXS[2]), .P``_rx_serial_data_ch3_rx_serial_data (RXS[3]), \
+        .P``_tx_serial_data_ch0_tx_serial_data (TXS[0]), .P``_tx_serial_data_ch1_tx_serial_data (TXS[1]), .P``_tx_serial_data_ch2_tx_serial_data (TXS[2]), .P``_tx_serial_data_ch3_tx_serial_data (TXS[3]), \
+        .P``_rx_clkout_ch0_clk (rxclk[S][0]), .P``_rx_clkout_ch1_clk (rxclk[S][1]), .P``_rx_clkout_ch2_clk (rxclk[S][2]), .P``_rx_clkout_ch3_clk (rxclk[S][3]), \
+        .P``_rx_coreclkin_ch0_clk (rxclk[S][0]), .P``_rx_coreclkin_ch1_clk (rxclk[S][1]), .P``_rx_coreclkin_ch2_clk (rxclk[S][2]), .P``_rx_coreclkin_ch3_clk (rxclk[S][3]), \
+        .P``_tx_clkout_ch0_clk (txclk[S][0]), .P``_tx_clkout_ch1_clk (txclk[S][1]), .P``_tx_clkout_ch2_clk (txclk[S][2]), .P``_tx_clkout_ch3_clk (txclk[S][3]), \
+        .P``_tx_coreclkin_ch0_clk (txclk[S][0]), .P``_tx_coreclkin_ch1_clk (txclk[S][0]), .P``_tx_coreclkin_ch2_clk (txclk[S][0]), .P``_tx_coreclkin_ch3_clk (txclk[S][0]), \
+        .P``_rx_analogreset_ch0_rx_analogreset (arst[S][0]), .P``_rx_analogreset_ch1_rx_analogreset (arst[S][1]), .P``_rx_analogreset_ch2_rx_analogreset (arst[S][2]), .P``_rx_analogreset_ch3_rx_analogreset (arst[S][3]), \
+        .P``_rx_digitalreset_ch0_rx_digitalreset (drst[S][0]), .P``_rx_digitalreset_ch1_rx_digitalreset (drst[S][1]), .P``_rx_digitalreset_ch2_rx_digitalreset (drst[S][2]), .P``_rx_digitalreset_ch3_rx_digitalreset (drst[S][3]), \
+        .P``_tx_analogreset_ch0_tx_analogreset (tarst[S][0]), .P``_tx_analogreset_ch1_tx_analogreset (tarst[S][1]), .P``_tx_analogreset_ch2_tx_analogreset (tarst[S][2]), .P``_tx_analogreset_ch3_tx_analogreset (tarst[S][3]), \
+        .P``_tx_digitalreset_ch0_tx_digitalreset (tdrst[S][0]), .P``_tx_digitalreset_ch1_tx_digitalreset (tdrst[S][1]), .P``_tx_digitalreset_ch2_tx_digitalreset (tdrst[S][2]), .P``_tx_digitalreset_ch3_tx_digitalreset (tdrst[S][3]), \
+        .P``_rx_cal_busy_ch0_rx_cal_busy (rx_calbusy[S][0]), .P``_rx_cal_busy_ch1_rx_cal_busy (rx_calbusy[S][1]), .P``_rx_cal_busy_ch2_rx_cal_busy (rx_calbusy[S][2]), .P``_rx_cal_busy_ch3_rx_cal_busy (rx_calbusy[S][3]), \
+        .P``_tx_cal_busy_ch0_tx_cal_busy (tx_calbusy[S][0]), .P``_tx_cal_busy_ch1_tx_cal_busy (tx_calbusy[S][1]), .P``_tx_cal_busy_ch2_tx_cal_busy (tx_calbusy[S][2]), .P``_tx_cal_busy_ch3_tx_cal_busy (tx_calbusy[S][3]), \
+        .P``_rx_is_lockedtodata_ch0_rx_is_lockedtodata (ltd[S][0]), .P``_rx_is_lockedtodata_ch1_rx_is_lockedtodata (ltd[S][1]), .P``_rx_is_lockedtodata_ch2_rx_is_lockedtodata (ltd[S][2]), .P``_rx_is_lockedtodata_ch3_rx_is_lockedtodata (ltd[S][3]), \
+        .P``_rx_is_lockedtoref_ch0_rx_is_lockedtoref (ltr[S][0]), .P``_rx_is_lockedtoref_ch1_rx_is_lockedtoref (ltr[S][1]), .P``_rx_is_lockedtoref_ch2_rx_is_lockedtoref (ltr[S][2]), .P``_rx_is_lockedtoref_ch3_rx_is_lockedtoref (ltr[S][3]), \
+        .P``_rx_enh_data_valid_ch0_rx_enh_data_valid (dvalid[S][0]), .P``_rx_enh_data_valid_ch1_rx_enh_data_valid (dvalid[S][1]), .P``_rx_enh_data_valid_ch2_rx_enh_data_valid (dvalid[S][2]), .P``_rx_enh_data_valid_ch3_rx_enh_data_valid (dvalid[S][3]), \
+        .P``_rx_parallel_data_ch0_rx_parallel_data (rxd[S][0]), .P``_rx_parallel_data_ch1_rx_parallel_data (rxd[S][1]), .P``_rx_parallel_data_ch2_rx_parallel_data (rxd[S][2]), .P``_rx_parallel_data_ch3_rx_parallel_data (rxd[S][3]), \
+        .P``_rx_control_ch0_rx_control (rxc[S][0]), .P``_rx_control_ch1_rx_control (rxc[S][1]), .P``_rx_control_ch2_rx_control (rxc[S][2]), .P``_rx_control_ch3_rx_control (rxc[S][3]), \
+        .P``_tx_parallel_data_ch0_tx_parallel_data ({64'd0, txd[S][0]}), .P``_tx_parallel_data_ch1_tx_parallel_data ({64'd0, txd[S][1]}), .P``_tx_parallel_data_ch2_tx_parallel_data ({64'd0, txd[S][2]}), .P``_tx_parallel_data_ch3_tx_parallel_data ({64'd0, txd[S][3]}), \
+        .P``_tx_control_ch0_tx_control (18'd0), .P``_tx_control_ch1_tx_control (18'd0), .P``_tx_control_ch2_tx_control (18'd0), .P``_tx_control_ch3_tx_control (18'd0), \
+        .P``_tx_enh_data_valid_ch0_tx_enh_data_valid (1'b1), .P``_tx_enh_data_valid_ch1_tx_enh_data_valid (1'b1), .P``_tx_enh_data_valid_ch2_tx_enh_data_valid (1'b1), .P``_tx_enh_data_valid_ch3_tx_enh_data_valid (1'b1), \
+        .P``_rx_set_locktodata_ch0_rx_set_locktodata (lctl[S][8]), .P``_rx_set_locktodata_ch1_rx_set_locktodata (lctl[S][9]), .P``_rx_set_locktodata_ch2_rx_set_locktodata (lctl[S][10]), .P``_rx_set_locktodata_ch3_rx_set_locktodata (lctl[S][11]), \
+        .P``_rx_set_locktoref_ch0_rx_set_locktoref (lctl[S][4]), .P``_rx_set_locktoref_ch1_rx_set_locktoref (lctl[S][5]), .P``_rx_set_locktoref_ch2_rx_set_locktoref (lctl[S][6]), .P``_rx_set_locktoref_ch3_rx_set_locktoref (lctl[S][7]), \
+        .P``_rx_seriallpbken_ch0_rx_seriallpbken (lctl[S][18]), .P``_rx_seriallpbken_ch1_rx_seriallpbken (lctl[S][19]), .P``_rx_seriallpbken_ch2_rx_seriallpbken (lctl[S][20]), .P``_rx_seriallpbken_ch3_rx_seriallpbken (lctl[S][21])
+        `PHYPORTS(phyn, 0, mell_rx, mell_tx),
+        .phyq_rx_cdr_refclk0_clk (clk_y5),
+        `PHYPORTS(phyq, 1, qsfp_rx, qsfp_tx)
+    );
+endmodule
