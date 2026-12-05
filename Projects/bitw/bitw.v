@@ -80,6 +80,12 @@ module bitw (
     wire [31:0]  tx_f [0:1], tx_pz [0:1];                                    // tx_mac of side s
     wire [31:0]  vl_pass [0:1], vl_drop [0:1], vl_swap [0:1], vl_push [0:1], vl_pop [0:1];   // vlan_proc of side s
     wire [31:0]  tx_dbg [0:1], ff_dbg [0:1];
+    wire [31:0]  cl_punt [0:1], cl_inject [0:1], cl_flood [0:1];
+    wire [31:0]  h_in, h_drop, h_lvl, h_out;                                 // hairpin FIFO (NIC side)
+    wire         hov, hosop, hoeop, hoerr, hordy;
+    wire [5:0]   holb;
+    wire [255:0] hod;
+    wire [31:0]  gwmac_lo, gwmac_hi, ctl_reg;                                // gateway MAC, control VLAN {[16] punt enable, [14:12] pcp, [11:0] vid}
     wire [11:0]  tbl_addr [0:1];
     wire [31:0]  tbl_q [0:1];
     reg  [1:0]   sync_xrst [0:1];
@@ -109,7 +115,17 @@ module bitw (
         // TX
         pcs_tx tx (.clk(txclk[s][0]), .no_am(lctl[s][16]), .txinv(lctl[s][3:0]), .src_valid(sv[s]), .src_data(sd[s]), .src_pop(sp[s]),
                    .txd0(txd[s][0]), .txd1(txd[s][1]), .txd2(txd[s][2]), .txd3(txd[s][3]), .n_groups(n_txg[s]));
-        tx_mac txm (.clk(txclk[s][0]), .iv(ov[s]), .isop(osop[s]), .ieop(oeop[s]), .ierr(oerr[s]), .ilb(olb[s]), .id(od[s]), .irdy(ordy[s]),
+        wire         av, asop, aeop, aerr, ardy;
+        wire [5:0]   alb;
+        wire [255:0] ad;
+        if (s == 0) begin : arb
+            fw_arb ar (.clk(txclk[0][0]), .v0(ov[0]), .sop0(osop[0]), .eop0(oeop[0]), .err0(oerr[0]), .lb0(olb[0]), .d0(od[0]), .rdy0(ordy[0]),
+                       .v1(hov), .sop1(hosop), .eop1(hoeop), .err1(hoerr), .lb1(holb), .d1(hod), .rdy1(hordy),
+                       .ov(av), .osop(asop), .oeop(aeop), .oerr(aerr), .olb(alb), .od(ad), .ordy(ardy));
+        end else begin : noarb
+            assign av = ov[1]; assign asop = osop[1]; assign aeop = oeop[1]; assign aerr = oerr[1]; assign alb = olb[1]; assign ad = od[1]; assign ordy[1] = ardy;
+        end
+        tx_mac txm (.clk(txclk[s][0]), .iv(av), .isop(asop), .ieop(aeop), .ierr(aerr), .ilb(alb), .id(ad), .irdy(ardy),
                     .pause_req(pz_req[s]), .pause_quanta(pz_q[s]), .src_mac(48'h02CA7A000000 | (s + 1)),
                     .hold_req(hold_req[s]), .hold_quanta(hold_q[s]), .quantum_cycles(4'd2),
                     .gv(sv[s]), .gd(sd[s]), .gpop(sp[s]), .clr(lctl[s][17]), .n_frames(tx_f[s]), .n_pause(tx_pz[s]), .dbg(tx_dbg[s]));
@@ -167,15 +183,36 @@ module bitw (
         always @(posedge txclk[s][0]) sync_pz <= {sync_pz[1:0], rxpz_tog};
         assign hold_req[s] = sync_pz[1] ^ sync_pz[2];
         assign hold_q[s]   = rxpz_hold;                           // stable long before the toggle arrives
-        // VLAN table action on the received frames (table RAM written by the host, read here in the rx clock domain)
+        // classify (VLAN table + punt/inject) -> modifier towards the other side (x) and, on the NIC side, towards the
+        // own link partner (h = hairpin: punted frames to the control VF, injected frames to the workload VLANs)
+        wire         cv, csop, ceop, cerr, en_x, en_h;
+        wire [5:0]   clb;
+        wire [255:0] cd;
+        wire [3:0]   act_x, act_h;
+        wire [11:0]  vid_x, vid_h;
+        wire [2:0]   pcp_x, pcp_h;
+        classify #(.SIDE_N(s == 0)) cl (.clk(rxclk[s][0]), .clr(lctl[s][17]), .punt_en(ctl_reg[16]), .gw_mac({gwmac_hi[15:0], gwmac_lo}), .ctl_vid(ctl_reg[11:0]), .ctl_pcp(ctl_reg[14:12]),
+                      .iv(fv[s]), .isop(fsop[s]), .ieop(feop[s]), .ierr(ferr[s]), .ilb(flb[s]), .id(fd[s]), .t_addr(tbl_addr[s]), .t_q(tbl_q[s]),
+                      .ov(cv), .osop(csop), .oeop(ceop), .oerr(cerr), .olb(clb), .od(cd), .en_x(en_x), .en_h(en_h), .act_x(act_x), .act_h(act_h),
+                      .vid_x(vid_x), .vid_h(vid_h), .pcp_x(pcp_x), .pcp_h(pcp_h), .n_punt(cl_punt[s]), .n_inject(cl_inject[s]), .n_flood(cl_flood[s]));
         wire         xv, xsop, xeop, xerr;
         wire [5:0]   xlb;
         wire [255:0] xd;
-        vlan_proc vp (.clk(rxclk[s][0]), .clr(lctl[s][17]), .bypass(lctl[s][25]),
-                      .iv(fv[s]), .isop(fsop[s]), .ieop(feop[s]), .ierr(ferr[s]), .ilb(flb[s]), .id(fd[s]),
-                      .t_addr(tbl_addr[s]), .t_q(tbl_q[s]),
-                      .ov(xv), .osop(xsop), .oeop(xeop), .oerr(xerr), .olb(xlb), .od(xd),
-                      .n_pass(vl_pass[s]), .n_drop(vl_drop[s]), .n_swap(vl_swap[s]), .n_push(vl_push[s]), .n_pop(vl_pop[s]));
+        vlan_mod vp (.clk(rxclk[s][0]), .clr(lctl[s][17]), .bypass(lctl[s][25]),
+                     .iv(cv), .isop(csop), .ieop(ceop), .ierr(cerr), .ien(en_x), .iact(act_x), .ivid(vid_x), .ipcp(pcp_x), .ilb(clb), .id(cd),
+                     .ov(xv), .osop(xsop), .oeop(xeop), .oerr(xerr), .olb(xlb), .od(xd),
+                     .n_pass(vl_pass[s]), .n_drop(vl_drop[s]), .n_swap(vl_swap[s]), .n_push(vl_push[s]), .n_pop(vl_pop[s]));
+        if (s == 0) begin : hp
+            wire         hv, hsop, heop, herr;
+            wire [5:0]   hlb;
+            wire [255:0] hd;
+            vlan_mod vh (.clk(rxclk[s][0]), .clr(lctl[s][17]), .bypass(1'b0),
+                         .iv(cv), .isop(csop), .ieop(ceop), .ierr(cerr), .ien(en_h), .iact(act_h), .ivid(vid_h), .ipcp(pcp_h), .ilb(clb), .id(cd),
+                         .ov(hv), .osop(hsop), .oeop(heop), .oerr(herr), .olb(hlb), .od(hd), .n_pass(), .n_drop(), .n_swap(), .n_push(), .n_pop());
+            fw_fifo fh (.wclk(rxclk[0][0]), .wclr(lctl[0][17]), .iv(hv), .isop(hsop), .ieop(heop), .ierr(herr), .ilb(hlb), .id(hd),
+                        .n_in(h_in), .n_drop(h_drop), .n_level(h_lvl),
+                        .rclk(txclk[0][0]), .rclr(lctl[0][17]), .ov(hov), .osop(hosop), .oeop(hoeop), .oerr(hoerr), .olb(holb), .od(hod), .ordy(hordy), .n_out(h_out), .dbg());
+        end
         fw_fifo ff (.wclk(rxclk[s][0]), .wclr(lctl[s][17]), .iv(xv), .isop(xsop), .ieop(xeop), .ierr(xerr), .ilb(xlb), .id(xd),
                     .n_in(f_in[s]), .n_drop(f_drop[s]), .n_level(f_lvl[s]),
                     .rclk(txclk[1 - s][0]), .rclr(lctl[1 - s][17]), .ov(ov[1 - s]), .osop(osop[1 - s]), .oeop(oeop[1 - s]), .oerr(oerr[1 - s]), .olb(olb[1 - s]), .od(od[1 - s]),
@@ -219,6 +256,8 @@ module bitw (
         .pcie_status_derr_cor_ext_rcv(derr_cor_ext_rcv),
         .leds_export (leds_pio), .magic_export (32'hCA7A0001), .uptime_export (uptime), .scratch_export (scratch_unused), .status_export (status),
         .temp_export (temp_word),
+        .gwmaclo_export (gwmac_lo), .gwmachi_export (gwmac_hi), .ctl_export (ctl_reg),
+        .hin_export (h_in), .hdrop_export (h_drop), .hlvl_export (h_lvl), .hout_export (h_out),
         .i2c1_sda_in (sda_ch1), .i2c1_scl_in (scl_ch1), .i2c1_sda_oe (sda1_oe), .i2c1_scl_oe (scl1_oe),
         .i2c_sda_in (sda_ch2), .i2c_scl_in (scl_ch2), .i2c_sda_oe (sda2_oe), .i2c_scl_oe (scl2_oe),
         .tsd_ctl_corectl (1'b1), .tsd_rst_reset (1'b0), .tsd_eoc_eoc (tsd_eoc), .tsd_temp_tempout (tsd_tempout),
@@ -232,7 +271,7 @@ module bitw (
         .nrxf_export (rx_f[0]), .nrxcrc_export (rx_crc[0]), .nrxctrl_export (rx_ctrl[0]), .nrxshort_export (rx_short[0]),
         .nfin_export (f_in[0]), .nfdrop_export (f_drop[0]), .nflvl_export (f_lvl[0]), .nfout_export (f_out[0]), .ntxf_export (tx_f[0]), .ntxpz_export (tx_pz[0]), .ntxg_export (n_txg[0]),
         .nvpass_export (vl_pass[0]), .nvdrop_export (vl_drop[0]), .nvswap_export (vl_swap[0]), .nvpush_export (vl_push[0]), .nvpop_export (vl_pop[0]),
-        .ntxdbg_export (tx_dbg[0]), .nffdbg_export (ff_dbg[0]),
+        .ntxdbg_export (tx_dbg[0]), .nffdbg_export (ff_dbg[0]), .npunt_export (cl_punt[0]), .ninject_export (cl_inject[0]), .nflood_export (cl_flood[0]),
         // side Q registers
         .qlctl_export (lctl[1]), .qlstat_export (lstat[1]),
         .qfreq0_export (freq[1][0]), .qfreq1_export (freq[1][1]), .qfreq2_export (freq[1][2]), .qfreq3_export (freq[1][3]),
@@ -243,7 +282,7 @@ module bitw (
         .qrxf_export (rx_f[1]), .qrxcrc_export (rx_crc[1]), .qrxctrl_export (rx_ctrl[1]), .qrxshort_export (rx_short[1]),
         .qfin_export (f_in[1]), .qfdrop_export (f_drop[1]), .qflvl_export (f_lvl[1]), .qfout_export (f_out[1]), .qtxf_export (tx_f[1]), .qtxpz_export (tx_pz[1]), .qtxg_export (n_txg[1]),
         .qvpass_export (vl_pass[1]), .qvdrop_export (vl_drop[1]), .qvswap_export (vl_swap[1]), .qvpush_export (vl_push[1]), .qvpop_export (vl_pop[1]),
-        .qtxdbg_export (tx_dbg[1]), .qffdbg_export (ff_dbg[1]),
+        .qtxdbg_export (tx_dbg[1]), .qffdbg_export (ff_dbg[1]), .qpunt_export (cl_punt[1]), .qinject_export (cl_inject[1]), .qflood_export (cl_flood[1]),
         // VLAN tables (s2 = fabric read port in the rx clock domain)
         .tbln_clk2_clk (rxclk[0][0]), .tbln_reset2_reset (1'b0), .tbln_reset2_reset_req (1'b0), .tbln_s2_address (tbl_addr[0]), .tbln_s2_chipselect (1'b1), .tbln_s2_clken (1'b1), .tbln_s2_write (1'b0), .tbln_s2_writedata (32'd0), .tbln_s2_byteenable (4'hF), .tbln_s2_readdata (tbl_q[0]),
         .tblq_clk2_clk (rxclk[1][0]), .tblq_reset2_reset (1'b0), .tblq_reset2_reset_req (1'b0), .tblq_s2_address (tbl_addr[1]), .tblq_s2_chipselect (1'b1), .tblq_s2_clken (1'b1), .tblq_s2_write (1'b0), .tblq_s2_writedata (32'd0), .tblq_s2_byteenable (4'hF), .tblq_s2_readdata (tbl_q[1]),

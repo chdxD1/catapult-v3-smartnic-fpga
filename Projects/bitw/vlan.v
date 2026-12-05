@@ -1,46 +1,43 @@
-// VLAN processor on the frame-word stream (see mac40.v for the fw format): looks the frame's VLAN id (0 = untagged)
-// up in a 4096-entry table and applies the entry's action to the frame:
+// VLAN modifier on the frame-word stream (see mac40.v for the fw format): applies the action that arrives with the
+// sop word (from classify.v) to the frame:
 //   action 0 pass, 1 drop, 2 swap (TCI := {pcp, 0, vid}), 3 push (insert a tag {pcp, 0, vid} before the existing
-//   header), 4 pop (remove the outer tag). Entry: [3:0] action, [15:4] vid, [18:16] pcp, [31:19] reserved.
-// Table port: synchronous RAM read, 1 cycle latency (Avalon on-chip memory s2 port without output register).
-module vlan_proc (
+//   header), 4 pop (remove the outer tag).
+module vlan_mod (
     input  wire         clk,
     input  wire         clr,
     input  wire         bypass,                     // table ignored, everything passes
-    // input stream
-    input  wire         iv, isop, ieop, ierr,
+    // input stream; action for the frame arrives with its sop word (en = 0: the frame is not for this destination)
+    input  wire         iv, isop, ieop, ierr, ien,
+    input  wire [3:0]   iact,
+    input  wire [11:0]  ivid,
+    input  wire [2:0]   ipcp,
     input  wire [5:0]   ilb,
     input  wire [255:0] id,
-    // table
-    output reg  [11:0]  t_addr = 12'd0,
-    input  wire [31:0]  t_q,
     // output stream
     output reg          ov = 1'b0, osop = 1'b0, oeop = 1'b0, oerr = 1'b0,
     output reg  [5:0]   olb = 6'd0,
     output reg  [255:0] od = 256'd0,
     output wire [31:0]  n_pass, n_drop, n_swap, n_push, n_pop
 );
-    // ---- lookup: VID from the sop word, read the table ----
-    wire        is_tagged = (id[8*12 +: 16] == 16'h0081);          // bytes 12,13 = 81 00
-    wire [11:0] vid    = is_tagged ? {id[8*14 +: 4], id[8*15 +: 8]} : 12'd0;
-    always @(posedge clk) if (iv && isop) t_addr <= vid;      // t_q valid two cycles after the sop word
-    // ---- two-stage delay line: the table result for a sop word is on t_q while that word sits in stage 2 ----
+    // ---- two-stage delay line (the modifier needs one word of lookahead for pop) ----
     reg          v1 = 0, sop1 = 0, eop1 = 0, err1 = 0, v2 = 0, sop2 = 0, eop2 = 0, err2 = 0;
     reg  [5:0]   lb1 = 0, lb2 = 0;
     reg  [255:0] d1 = 0, d2 = 0;
+    reg  [3:0]   a1 = 0, a2 = 0;         // action travelling with the sop word (drop when not enabled)
+    reg  [11:0]  nv1 = 0, nv2 = 0;
+    reg  [2:0]   pc1 = 0, pc2 = 0;
+    wire [3:0]   iact_eff = bypass ? 4'd0 : (ien ? iact : 4'd1);
     always @(posedge clk) begin
-        v1 <= iv; sop1 <= isop; eop1 <= ieop; err1 <= ierr; lb1 <= ilb; d1 <= id;
-        v2 <= v1; sop2 <= sop1; eop2 <= eop1; err2 <= err1; lb2 <= lb1; d2 <= d1;
+        v1 <= iv; sop1 <= isop; eop1 <= ieop; err1 <= ierr; lb1 <= ilb; d1 <= id; a1 <= iact_eff; nv1 <= ivid; pc1 <= ipcp;
+        v2 <= v1; sop2 <= sop1; eop2 <= eop1; err2 <= err1; lb2 <= lb1; d2 <= d1; a2 <= a1; nv2 <= nv1; pc2 <= pc1;
     end
-    // the entry read for a sop word arrives when that word is in stage 2 (addr registered at input -> q one cycle later)
     reg  [3:0]  act = 4'd0;              // action for the frame in progress (latched at its sop)
     reg  [2:0]  pcp = 3'd0;
     reg  [11:0] nvid = 12'd0;
-    wire [31:0] ent = t_q;               // RAM output for the address registered two cycles ago = this sop word (now in stage 2)
-    wire [3:0]  act_now = (sop2 ? (bypass ? 4'd0 : ent[3:0]) : act);
-    wire [2:0]  pcp_now = sop2 ? ent[18:16] : pcp;
-    wire [11:0] vid_now = sop2 ? ent[15:4] : nvid;
-    always @(posedge clk) if (v2 && sop2) begin act <= bypass ? 4'd0 : ent[3:0]; pcp <= ent[18:16]; nvid <= ent[15:4]; end
+    wire [3:0]  act_now = sop2 ? a2 : act;
+    wire [2:0]  pcp_now = sop2 ? pc2 : pcp;
+    wire [11:0] vid_now = sop2 ? nv2 : nvid;
+    always @(posedge clk) if (v2 && sop2) begin act <= a2; pcp <= pc2; nvid <= nv2; end
     // stage 2 -> transformed words (up to two per input word at a frame end), into a small dual-push FIFO
     wire [15:0] newtag_tci = {pcp_now, 1'b0, vid_now[11:8], vid_now[7:0]};          // bytes 14,15 as they appear in the word
     wire [31:0] newtag = {vid_now[7:0], pcp_now, 1'b0, vid_now[11:8], 8'h00, 8'h81};  // bytes 12..15 = 81 00 TCI_hi TCI_lo

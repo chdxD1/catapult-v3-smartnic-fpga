@@ -19,13 +19,17 @@ CAP = {"n": 0x10000, "q": 0x20000}
 RATE = {"n": 201.416, "q": 161.133}
 REG = {"lctl": 0x00, "lstat": 0x10, "freq": 0x20, "am": 0x60, "bad": 0xA0, "blk": 0xE0, "align": 0x120, "amg": 0x130,
        "rxf": 0x140, "rxcrc": 0x150, "rxctrl": 0x160, "rxshort": 0x170, "fin": 0x180, "fdrop": 0x190, "flvl": 0x1A0, "fout": 0x1B0,
-       "txf": 0x1C0, "txpz": 0x1D0, "txg": 0x1E0, "vpass": 0x1F0, "vdrop": 0x200, "vswap": 0x210, "vpush": 0x220, "vpop": 0x230, "txdbg": 0x240, "ffdbg": 0x250}
+       "txf": 0x1C0, "txpz": 0x1D0, "txg": 0x1E0, "vpass": 0x1F0, "vdrop": 0x200, "vswap": 0x210, "vpush": 0x220, "vpop": 0x230, "txdbg": 0x240, "ffdbg": 0x250, "punt": 0x260, "inject": 0x270, "flood": 0x280}
+GLB = {"gwmaclo": 0xC0, "gwmachi": 0xD0, "ctl": 0xE0, "hin": 0xF0, "hdrop": 0x100, "hlvl": 0x110, "hout": 0x120}
 TBL = {"n": 0x30000, "q": 0x34000}
 ACT = {"pass": 0, "drop": 1, "swap": 2, "push": 3, "pop": 4}
 
 def status(b, s):
     base = SIDE[s]; rd = lambda r, i=0: b.rd(base + REG[r] + 16 * i)
     st = rd("lstat"); ctl = rd("lctl"); al = rd("align")
+    if s == "n":
+        c = b.rd(GLB["ctl"]); m = (b.rd(GLB["gwmachi"]) << 32) | b.rd(GLB["gwmaclo"])
+        print(f"gateway MAC {':'.join(f'{(m >> (8*k)) & 255:02x}' for k in range(5, -1, -1))}  control VLAN {c & 0xFFF} pcp {(c >> 12) & 7}  punt/inject {'ON' if c >> 16 & 1 else 'off'}")
     print(f"side {s} ({'NIC lanes 12.89' if s == 'n' else 'QSFP lanes 10.3125'} Gb/s)   lane 3210")
     for name, sh in (("lockedtoref", 0), ("lockedtodata", 4), ("blk_lock", 8), ("rx_ready", 12), ("cap_done", 20), ("tx_ready", 24)):
         print(f"  {name:13s}  {(st >> sh) & 0xF:04b}")
@@ -40,6 +44,7 @@ def status(b, s):
     print(f"  rx_mac: frames {rd('rxf')}  crc errors {rd('rxcrc')}  pause/ctrl dropped {rd('rxctrl')}  runts {rd('rxshort')}   pause gen {'on' if ctl >> 23 & 1 else 'off'}")
     print(f"  fifo (fed by this RX): in {rd('fin')}  drops {rd('fdrop')}  level {rd('flvl')} words  out {rd('fout')}   |   this TX: frames {rd('txf')}  pause frames {rd('txpz')}  groups {rd('txg')}")
     print(f"  vlan table {'BYPASSED' if ctl >> 25 & 1 else 'active'}: pass {rd('vpass')}  drop {rd('vdrop')}  swap {rd('vswap')}  push {rd('vpush')}  pop {rd('vpop')}")
+    print(f"  classify: punted {rd('punt')}  injected {rd('inject')}  flooded {rd('flood')}" + (f"   hairpin fifo: in {b.rd(GLB['hin'])} drops {b.rd(GLB['hdrop'])} level {b.rd(GLB['hlvl'])} out {b.rd(GLB['hout'])}" if s == "n" else ""))
     td = rd('txdbg'); fdb = rd('ffdbg')
     print(f"  tx_mac: st {td & 3} holding {td >> 2 & 1} blocked {td >> 3 & 1} pz_pend {td >> 4 & 1} pz_act {td >> 5 & 1} inframe {td >> 6 & 1} gv {td >> 7 & 1} hold_q {td >> 16}   "
           f"fifo: used {fdb >> 19} full {fdb >> 15 & 1} tokfull {fdb >> 14 & 1} empty {fdb >> 13 & 1} tokempty {fdb >> 12 & 1} credit {fdb & 0xFF}")
@@ -52,14 +57,24 @@ def main():
     ap.add_argument("--no-am", type=int, choices=(0, 1), dest="no_am"); ap.add_argument("--pause", type=int, choices=(0, 1), help="PAUSE generation on/off"); ap.add_argument("--vlan-bypass", type=int, choices=(0, 1), dest="vbypass");
     ap.add_argument("--set", nargs="+", metavar="X", help="VLAN table entry for --side: VID ACTION [NEWVID [PCP]] (VID 0 = untagged; action pass|drop|swap|push|pop)")
     ap.add_argument("--dump", action="store_true", help="list non-zero VLAN table entries of --side")
+    ap.add_argument("--gw-mac", dest="gwmac", help="gateway MAC (frames to it are punted), e.g. 02:ca:7a:00:00:10")
+    ap.add_argument("--ctl", nargs="+", metavar="X", help="control VLAN: VID [PCP]")
+    ap.add_argument("--punt", type=int, choices=(0, 1), help="punt/inject enable")
     ap.add_argument("--table-clear", action="store_true", dest="tclear", help="zero the VLAN table of --side");
     ap.add_argument("--retimer-rate", choices=("10.3125", "10.9375", "12.5", "bypass", "retimed"), help="program the DS250DF810 on bus 1 (volatile: redo after every power cycle)"); ap.add_argument("--retimer", action="store_true", help="dump retimer registers"); ap.add_argument("--ltr", type=lambda s: int(s, 0)); ap.add_argument("--ltd", type=lambda s: int(s, 0))
     a = ap.parse_args()
     b = t.Bar0(t.find_device())
     if b.rd(0x10) != 0xCA7A0001: sys.exit("magic mismatch")
-    if b.rd(0x40) != 0xCA7A000C: sys.exit(f"sysid 0x{b.rd(0x40):08x}: not the bitw (VLAN) bitstream")
+    if b.rd(0x40) != 0xCA7A000D: sys.exit(f"sysid 0x{b.rd(0x40):08x}: not the bitw (punt) bitstream")
     if a.retimer or a.retimer_rate:
         t.BUS = 1; i2c = t.I2C(b, 0x200, clk_hz=100_000_000); t.retimer(i2c, a.retimer_rate); return
+    if a.gwmac:
+        m = int(a.gwmac.replace(":", ""), 16); b.wr(GLB["gwmaclo"], m & 0xFFFFFFFF); b.wr(GLB["gwmachi"], m >> 32); print(f"gateway MAC {a.gwmac}")
+    if a.ctl or a.punt is not None:
+        c = b.rd(GLB["ctl"])
+        if a.ctl: c = (c & ~0x7FFF) | (int(a.ctl[0], 0) & 0xFFF) | ((int(a.ctl[1], 0) & 7) << 12 if len(a.ctl) > 1 else 0)
+        if a.punt is not None: c = (c & ~(1 << 16)) | (a.punt << 16)
+        b.wr(GLB["ctl"], c); print(f"control VLAN {c & 0xFFF} pcp {(c >> 12) & 7} punt {'on' if c >> 16 & 1 else 'off'}")
     sides = [a.side] if a.side else ["n", "q"]
     for s in sides:
         base = SIDE[s]; ctl = b.rd(base + REG["lctl"])
