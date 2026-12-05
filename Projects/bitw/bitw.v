@@ -78,6 +78,9 @@ module bitw (
     wire [31:0]  rx_f [0:1], rx_crc [0:1], rx_ctrl [0:1], rx_short [0:1];   // rx_mac of side s
     wire [31:0]  f_in [0:1], f_drop [0:1], f_lvl [0:1], f_out [0:1];        // fw_fifo written by side s's RX (read by the other TX)
     wire [31:0]  tx_f [0:1], tx_pz [0:1];                                    // tx_mac of side s
+    wire [31:0]  vl_pass [0:1], vl_drop [0:1], vl_swap [0:1], vl_push [0:1], vl_pop [0:1];   // vlan_proc of side s
+    wire [11:0]  tbl_addr [0:1];
+    wire [31:0]  tbl_q [0:1];
     reg  [1:0]   sync_xrst [0:1];
     wire         xcvr_reset [0:1];
     wire [31:0]  lstat [0:1];
@@ -163,7 +166,16 @@ module bitw (
         always @(posedge txclk[s][0]) sync_pz <= {sync_pz[1:0], rxpz_tog};
         assign hold_req[s] = sync_pz[1] ^ sync_pz[2];
         assign hold_q[s]   = rxpz_hold;                           // stable long before the toggle arrives
-        fw_fifo ff (.wclk(rxclk[s][0]), .wclr(lctl[s][17]), .iv(fv[s]), .isop(fsop[s]), .ieop(feop[s]), .ierr(ferr[s]), .ilb(flb[s]), .id(fd[s]),
+        // VLAN table action on the received frames (table RAM written by the host, read here in the rx clock domain)
+        wire         xv, xsop, xeop, xerr;
+        wire [5:0]   xlb;
+        wire [255:0] xd;
+        vlan_proc vp (.clk(rxclk[s][0]), .clr(lctl[s][17]), .bypass(lctl[s][25]),
+                      .iv(fv[s]), .isop(fsop[s]), .ieop(feop[s]), .ierr(ferr[s]), .ilb(flb[s]), .id(fd[s]),
+                      .t_addr(tbl_addr[s]), .t_q(tbl_q[s]),
+                      .ov(xv), .osop(xsop), .oeop(xeop), .oerr(xerr), .olb(xlb), .od(xd),
+                      .n_pass(vl_pass[s]), .n_drop(vl_drop[s]), .n_swap(vl_swap[s]), .n_push(vl_push[s]), .n_pop(vl_pop[s]));
+        fw_fifo ff (.wclk(rxclk[s][0]), .wclr(lctl[s][17]), .iv(xv), .isop(xsop), .ieop(xeop), .ierr(xerr), .ilb(xlb), .id(xd),
                     .n_in(f_in[s]), .n_drop(f_drop[s]), .n_level(f_lvl[s]),
                     .rclk(txclk[1 - s][0]), .rclr(lctl[1 - s][17]), .ov(ov[1 - s]), .osop(osop[1 - s]), .oeop(oeop[1 - s]), .oerr(oerr[1 - s]), .olb(olb[1 - s]), .od(od[1 - s]),
                     .ordy(ordy[1 - s]), .n_out(f_out[s]));
@@ -218,6 +230,7 @@ module bitw (
         .nalign_export ({lanemap[0], n_loss[0][23:0]}), .namg_export (n_amg[0]),
         .nrxf_export (rx_f[0]), .nrxcrc_export (rx_crc[0]), .nrxctrl_export (rx_ctrl[0]), .nrxshort_export (rx_short[0]),
         .nfin_export (f_in[0]), .nfdrop_export (f_drop[0]), .nflvl_export (f_lvl[0]), .nfout_export (f_out[0]), .ntxf_export (tx_f[0]), .ntxpz_export (tx_pz[0]), .ntxg_export (n_txg[0]),
+        .nvpass_export (vl_pass[0]), .nvdrop_export (vl_drop[0]), .nvswap_export (vl_swap[0]), .nvpush_export (vl_push[0]), .nvpop_export (vl_pop[0]),
         // side Q registers
         .qlctl_export (lctl[1]), .qlstat_export (lstat[1]),
         .qfreq0_export (freq[1][0]), .qfreq1_export (freq[1][1]), .qfreq2_export (freq[1][2]), .qfreq3_export (freq[1][3]),
@@ -227,6 +240,10 @@ module bitw (
         .qalign_export ({lanemap[1], n_loss[1][23:0]}), .qamg_export (n_amg[1]),
         .qrxf_export (rx_f[1]), .qrxcrc_export (rx_crc[1]), .qrxctrl_export (rx_ctrl[1]), .qrxshort_export (rx_short[1]),
         .qfin_export (f_in[1]), .qfdrop_export (f_drop[1]), .qflvl_export (f_lvl[1]), .qfout_export (f_out[1]), .qtxf_export (tx_f[1]), .qtxpz_export (tx_pz[1]), .qtxg_export (n_txg[1]),
+        .qvpass_export (vl_pass[1]), .qvdrop_export (vl_drop[1]), .qvswap_export (vl_swap[1]), .qvpush_export (vl_push[1]), .qvpop_export (vl_pop[1]),
+        // VLAN tables (s2 = fabric read port in the rx clock domain)
+        .tbln_clk2_clk (rxclk[0][0]), .tbln_reset2_reset (1'b0), .tbln_reset2_reset_req (1'b0), .tbln_s2_address (tbl_addr[0]), .tbln_s2_chipselect (1'b1), .tbln_s2_clken (1'b1), .tbln_s2_write (1'b0), .tbln_s2_writedata (32'd0), .tbln_s2_byteenable (4'hF), .tbln_s2_readdata (tbl_q[0]),
+        .tblq_clk2_clk (rxclk[1][0]), .tblq_reset2_reset (1'b0), .tblq_reset2_reset_req (1'b0), .tblq_s2_address (tbl_addr[1]), .tblq_s2_chipselect (1'b1), .tblq_s2_clken (1'b1), .tblq_s2_write (1'b0), .tblq_s2_writedata (32'd0), .tblq_s2_byteenable (4'hF), .tblq_s2_readdata (tbl_q[1]),
         // capture RAMs
         .capn0_clk2_clk (rxclk[0][0]), .capn0_reset2_reset (1'b0), .capn0_reset2_reset_req (1'b0), .capn0_s2_address (cap_addr[0][0]), .capn0_s2_chipselect (cap_wr[0][0]), .capn0_s2_clken (1'b1), .capn0_s2_write (cap_wr[0][0]), .capn0_s2_writedata (cap_data[0][0]), .capn0_s2_byteenable (16'hFFFF), .capn0_s2_readdata (),
         .capn1_clk2_clk (rxclk[0][1]), .capn1_reset2_reset (1'b0), .capn1_reset2_reset_req (1'b0), .capn1_s2_address (cap_addr[0][1]), .capn1_s2_chipselect (cap_wr[0][1]), .capn1_s2_clken (1'b1), .capn1_s2_write (cap_wr[0][1]), .capn1_s2_writedata (cap_data[0][1]), .capn1_s2_byteenable (16'hFFFF), .capn1_s2_readdata (),

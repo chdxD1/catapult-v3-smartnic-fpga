@@ -5,6 +5,7 @@
   sudo tools/bitw.py --watch
   sudo tools/bitw.py --side n --clear        # per-side knobs: --clear --xreset --lpbk MASK --no-am 0|1 --rxinv MASK --txinv MASK
   sudo tools/bitw.py --side q --capture      # marker-triggered capture + software PCS decode of that side's RX
+  sudo tools/bitw.py --side n --set 100 drop  # VLAN table: --set VID pass|drop|swap|push|pop [NEWVID [PCP]], --dump, --table-clear
 After a power cycle the QSFP retimer is back at 25G: sudo tools/bitw.py --retimer-rate 10.3125 (never read the DAC EEPROM at 0x50).
 Register map: bitw_sys.tcl. Side n = ConnectX-4 Lx lanes (12.89 Gb/s), side q = QSFP lanes (10.3125 Gb/s).
 """
@@ -13,12 +14,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("qsfp40am", os.path.join(HERE, "qsfp40am.py"))
 q = importlib.util.module_from_spec(spec); spec.loader.exec_module(q)
 t = q.t
-SIDE = {"n": 0x400, "q": 0x600}
+SIDE = {"n": 0x400, "q": 0x700}
 CAP = {"n": 0x10000, "q": 0x20000}
 RATE = {"n": 201.416, "q": 161.133}
 REG = {"lctl": 0x00, "lstat": 0x10, "freq": 0x20, "am": 0x60, "bad": 0xA0, "blk": 0xE0, "align": 0x120, "amg": 0x130,
        "rxf": 0x140, "rxcrc": 0x150, "rxctrl": 0x160, "rxshort": 0x170, "fin": 0x180, "fdrop": 0x190, "flvl": 0x1A0, "fout": 0x1B0,
-       "txf": 0x1C0, "txpz": 0x1D0, "txg": 0x1E0}
+       "txf": 0x1C0, "txpz": 0x1D0, "txg": 0x1E0, "vpass": 0x1F0, "vdrop": 0x200, "vswap": 0x210, "vpush": 0x220, "vpop": 0x230}
+TBL = {"n": 0x30000, "q": 0x34000}
+ACT = {"pass": 0, "drop": 1, "swap": 2, "push": 3, "pop": 4}
 
 def status(b, s):
     base = SIDE[s]; rd = lambda r, i=0: b.rd(base + REG[r] + 16 * i)
@@ -36,17 +39,22 @@ def status(b, s):
               f"  bad headers {rd('bad', i):10d}  blocks {rd('blk', i):12d}")
     print(f"  rx_mac: frames {rd('rxf')}  crc errors {rd('rxcrc')}  pause/ctrl dropped {rd('rxctrl')}  runts {rd('rxshort')}   pause gen {'on' if ctl >> 23 & 1 else 'off'}")
     print(f"  fifo (fed by this RX): in {rd('fin')}  drops {rd('fdrop')}  level {rd('flvl')} words  out {rd('fout')}   |   this TX: frames {rd('txf')}  pause frames {rd('txpz')}  groups {rd('txg')}")
+    print(f"  vlan table {'BYPASSED' if ctl >> 25 & 1 else 'active'}: pass {rd('vpass')}  drop {rd('vdrop')}  swap {rd('vswap')}  push {rd('vpush')}  pop {rd('vpop')}")
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--side", choices=("n", "q")); ap.add_argument("--watch", action="store_true"); ap.add_argument("--capture", action="store_true")
     ap.add_argument("--clear", action="store_true"); ap.add_argument("--xreset", action="store_true")
     ap.add_argument("--lpbk", type=lambda s: int(s, 0)); ap.add_argument("--rxinv", type=lambda s: int(s, 0)); ap.add_argument("--txinv", type=lambda s: int(s, 0))
-    ap.add_argument("--no-am", type=int, choices=(0, 1), dest="no_am"); ap.add_argument("--pause", type=int, choices=(0, 1), help="PAUSE generation on/off"); ap.add_argument("--retimer-rate", choices=("10.3125", "10.9375", "12.5", "bypass", "retimed"), help="program the DS250DF810 on bus 1 (volatile: redo after every power cycle)"); ap.add_argument("--retimer", action="store_true", help="dump retimer registers"); ap.add_argument("--ltr", type=lambda s: int(s, 0)); ap.add_argument("--ltd", type=lambda s: int(s, 0))
+    ap.add_argument("--no-am", type=int, choices=(0, 1), dest="no_am"); ap.add_argument("--pause", type=int, choices=(0, 1), help="PAUSE generation on/off"); ap.add_argument("--vlan-bypass", type=int, choices=(0, 1), dest="vbypass");
+    ap.add_argument("--set", nargs="+", metavar="X", help="VLAN table entry for --side: VID ACTION [NEWVID [PCP]] (VID 0 = untagged; action pass|drop|swap|push|pop)")
+    ap.add_argument("--dump", action="store_true", help="list non-zero VLAN table entries of --side")
+    ap.add_argument("--table-clear", action="store_true", dest="tclear", help="zero the VLAN table of --side");
+    ap.add_argument("--retimer-rate", choices=("10.3125", "10.9375", "12.5", "bypass", "retimed"), help="program the DS250DF810 on bus 1 (volatile: redo after every power cycle)"); ap.add_argument("--retimer", action="store_true", help="dump retimer registers"); ap.add_argument("--ltr", type=lambda s: int(s, 0)); ap.add_argument("--ltd", type=lambda s: int(s, 0))
     a = ap.parse_args()
     b = t.Bar0(t.find_device())
     if b.rd(0x10) != 0xCA7A0001: sys.exit("magic mismatch")
-    if b.rd(0x40) != 0xCA7A000B: sys.exit(f"sysid 0x{b.rd(0x40):08x}: not the bitw (MAC) bitstream")
+    if b.rd(0x40) != 0xCA7A000C: sys.exit(f"sysid 0x{b.rd(0x40):08x}: not the bitw (VLAN) bitstream")
     if a.retimer or a.retimer_rate:
         t.BUS = 1; i2c = t.I2C(b, 0x200, clk_hz=100_000_000); t.retimer(i2c, a.retimer_rate); return
     sides = [a.side] if a.side else ["n", "q"]
@@ -59,11 +67,27 @@ def main():
         if a.txinv is not None: ctl = (ctl & ~0xF) | (a.txinv & 0xF)
         if a.no_am is not None: ctl = (ctl & ~(1 << 16)) | (a.no_am << 16)
         if a.pause is not None: ctl = (ctl & ~(1 << 23)) | (a.pause << 23)
+        if a.vbypass is not None: ctl = (ctl & ~(1 << 25)) | (a.vbypass << 25)
         if a.clear: ctl ^= 1 << 17
         b.wr(base + REG["lctl"], ctl)
         if a.xreset:
             b.wr(base + REG["lctl"], ctl | 1 << 14); time.sleep(0.1); b.wr(base + REG["lctl"], ctl); time.sleep(0.5); print(f"side {s}: transceiver reset pulsed")
     if a.clear: time.sleep(0.3)
+    if a.set or a.dump or a.tclear:
+        if not a.side: sys.exit("--side n|q required for table operations")
+        base = TBL[a.side]
+        if a.tclear:
+            for i in range(4096): b.wr(base + 4 * i, 0)
+            print(f"side {a.side}: table cleared")
+        if a.set:
+            vid = int(a.set[0], 0); act = ACT[a.set[1]]; nv = int(a.set[2], 0) if len(a.set) > 2 else 0; pcp = int(a.set[3], 0) if len(a.set) > 3 else 0
+            b.wr(base + 4 * vid, act | (nv << 4) | (pcp << 16)); print(f"side {a.side}: vid {vid} -> {a.set[1]}" + (f" {nv} pcp {pcp}" if act in (2, 3) else ""))
+        if a.dump:
+            names = {v: k for k, v in ACT.items()}
+            for i in range(4096):
+                e = b.rd(base + 4 * i)
+                if e: print(f"  vid {i:4d}: {names.get(e & 15, e & 15):5s} vid {(e >> 4) & 0xFFF} pcp {(e >> 16) & 7}")
+        return
     while True:
         for s in sides:
             status(b, s)

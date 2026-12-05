@@ -30,6 +30,7 @@ set_global_assignment -name OUTPUT_IO_TIMING_FAR_END_VMEAS "HALF SIGNAL SWING" -
 set_global_assignment -name SYSTEMVERILOG_FILE bitw.v
 set_global_assignment -name SYSTEMVERILOG_FILE pcs40.v
 set_global_assignment -name SYSTEMVERILOG_FILE mac40.v
+set_global_assignment -name SYSTEMVERILOG_FILE vlan.v
 set_global_assignment -name VERILOG_FILE crc32_256.v
 set_global_assignment -name SDC_FILE bitw.sdc
 

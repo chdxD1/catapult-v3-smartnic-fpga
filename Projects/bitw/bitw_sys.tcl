@@ -1,9 +1,9 @@
 # Platform Designer system for bitw (bump-in-the-wire): PCIe Gen3 x4 endpoint (1172:ca7a, subsystem 000A, BAR0 256 KB),
 # two 4-channel Native PHYs (phyn = ConnectX-4 Lx lanes at 12.890625 Gb/s, ATX PLL on Y6; phyq = QSFP lanes at
 # 10.3125 Gb/s, ATX PLL on Y5), sensors as qsfp40am. Register map (32-bit registers, 16-byte stride):
-#   0x0000 leds  0x0010 magic  0x0020 uptime  0x0030 scratch  0x0040 sysid (0xCA7A000B)  0x0050 pcie status
+#   0x0000 leds  0x0010 magic  0x0020 uptime  0x0030 scratch  0x0040 sysid (0xCA7A000C)  0x0050 pcie status
 #   0x0180 pio_temp (TSD)  0x0200 i2c1 (bus 1 retimer/QSFP)  0x0300 i2c (bus 2 sensors)
-#   side N (NIC lanes) at 0x400, side Q (QSFP lanes) at 0x600, each:
+#   side N (NIC lanes) at 0x400, side Q (QSFP lanes) at 0x700, each:
 #     +0x000 lctl: [3:0] TX polarity invert per lane, [7:4] rx_set_locktoref, [11:8] rx_set_locktodata, [12] capture arm
 #            toggle, [13] capture-all, [14] transceiver reset, [16] no alignment markers, [17] clear counters toggle,
 #            [21:18] serial loopback per lane, [22] capture triggers on a marker, [26] RX header swap, [31:28] RX polarity invert
@@ -14,7 +14,10 @@
 #     +0x140 rx_mac frames, +0x150 rx CRC errors, +0x160 rx MAC-control frames dropped, +0x170 rx runts,
 #     +0x180 FIFO (fed by this RX) frames in, +0x190 FIFO drops, +0x1A0 FIFO level (words), +0x1B0 FIFO frames out,
 #     +0x1C0 tx_mac frames sent, +0x1D0 PAUSE frames sent, +0x1E0 groups sent by this side's pcs_tx
-#            lctl[23] = enable PAUSE generation (off after reset)
+#            lctl[23] = enable PAUSE generation (off after reset), lctl[25] = bypass the VLAN table
+#     +0x1F0 VLAN pass, +0x200 drop, +0x210 swap, +0x220 push, +0x230 pop counters
+#   VLAN tables (4096 x 32 bit, index = VLAN id, 0 = untagged; entry [3:0] action 0 pass 1 drop 2 swap 3 push 4 pop,
+#   [15:4] vid, [18:16] pcp): side N at 0x30000, side Q at 0x34000 (32-bit words)
 #   capture RAMs (1024 x 128 bit per lane): side N lanes at 0x10000 + n*0x4000, side Q at 0x20000 + n*0x4000
 package require -exact qsys 25.1
 create_system bitw_sys
@@ -72,8 +75,8 @@ set_instance_parameter_value slow_clk resetSynchronousEdges {DEASSERT}
 set pios {pio_leds Output 9 85 0x000  pio_magic Input 32 0 0x010  pio_uptime Input 32 0 0x020  pio_scratch Output 32 0 0x030
           pio_status Input 32 0 0x050  pio_temp Input 32 0 0x180}
 set sidebase(n) 0x400
-set sidebase(q) 0x600
-set sideregs {lctl lstat freq0 freq1 freq2 freq3 am0 am1 am2 am3 bad0 bad1 bad2 bad3 blk0 blk1 blk2 blk3 align amg rxf rxcrc rxctrl rxshort fin fdrop flvl fout txf txpz txg}
+set sidebase(q) 0x700
+set sideregs {lctl lstat freq0 freq1 freq2 freq3 am0 am1 am2 am3 bad0 bad1 bad2 bad3 blk0 blk1 blk2 blk3 align amg rxf rxcrc rxctrl rxshort fin fdrop flvl fout txf txpz txg vpass vdrop vswap vpush vpop}
 foreach s {n q} {
     set off 0
     foreach r $sideregs {
@@ -89,12 +92,21 @@ foreach {n dir w rv b} $pios {
     set_instance_parameter_value $n resetValue $rv
 }
 add_instance sysid altera_avalon_sysid_qsys
-set_instance_parameter_value sysid id 3396993035
+set_instance_parameter_value sysid id 3396993036
 add_instance i2c1 altera_avalon_i2c
 set_instance_parameter_value i2c1 FIFO_DEPTH 16
 add_instance i2c altera_avalon_i2c
 set_instance_parameter_value i2c FIFO_DEPTH 16
 add_instance tsd altera_temp_sense
+foreach n {tbln tblq} {
+    add_instance $n altera_avalon_onchip_memory2
+    set_instance_parameter_value $n memorySize 16384
+    set_instance_parameter_value $n dataWidth 32
+    set_instance_parameter_value $n dualPort 1
+    set_instance_parameter_value $n singleClockOperation 0
+    set_instance_parameter_value $n writable 1
+    set_instance_parameter_value $n initMemContent 0
+}
 foreach n {capn0 capn1 capn2 capn3 capq0 capq1 capq2 capq3} {
     add_instance $n altera_avalon_onchip_memory2
     set_instance_parameter_value $n memorySize 16384
@@ -193,6 +205,12 @@ foreach {cb cbase} {capbn 0x10000 capbq 0x20000} {
     add_connection front.m0 $cb.s0
     set_connection_parameter_value front.m0/$cb.s0 baseAddress $cbase
 }
+foreach {m b} {tbln 0x30000 tblq 0x34000} {
+    add_connection hip.coreclkout_hip $m.clk1
+    add_connection hip.app_nreset_status $m.reset1
+    add_connection front.m0 $m.s1
+    set_connection_parameter_value front.m0/$m.s1 baseAddress $b
+}
 foreach {m cb b} {capn0 capbn 0x0000 capn1 capbn 0x4000 capn2 capbn 0x8000 capn3 capbn 0xC000 capq0 capbq 0x0000 capq1 capbq 0x4000 capq2 capbq 0x8000 capq3 capbq 0xC000} {
     add_connection hip.coreclkout_hip $m.clk1
     add_connection hip.app_nreset_status $m.reset1
@@ -216,7 +234,7 @@ export_if tsd_ctl tsd.corectl {conduit end}
 export_if tsd_eoc tsd.eoc {conduit end}
 export_if tsd_rst tsd.reset {conduit end}
 export_if tsd_temp tsd.tempout {conduit end}
-foreach n {capn0 capn1 capn2 capn3 capq0 capq1 capq2 capq3} {
+foreach n {tbln tblq capn0 capn1 capn2 capn3 capq0 capq1 capq2 capq3} {
     export_if ${n}_clk2 $n.clk2 {clock sink}
     export_if ${n}_reset2 $n.reset2 {reset sink}
     export_if ${n}_s2 $n.s2 {avalon slave}

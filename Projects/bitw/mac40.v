@@ -298,9 +298,20 @@ module tx_mac (
         end
         if (pz_pend && !pz_act && !inframe && !(adv && iv && !ieop)) begin pz_act <= 1'b1; pz_pend <= 1'b0; end
     end
-    // stage 0: register the (muxed) input word - the FIFO RAM output must not feed the CRC network directly
+    // stage 0: register the (muxed) input word - the FIFO RAM output must not feed the CRC network directly.
+    // Minimum frame size: a frame whose second word ends before byte 60 (e.g. after a VLAN pop) is zero-padded to 60
+    // bytes here so the FCS covers the padding and the far MAC does not see a runt.
     reg          v0 = 1'b0, sop0 = 1'b0, eop0 = 1'b0, err0 = 1'b0; reg [5:0] lb0 = 6'd32; reg [255:0] d0 = 256'd0;
-    always @(posedge clk) if (adv) begin v0 <= s_v; sop0 <= s_sop; eop0 <= s_eop; err0 <= s_err; lb0 <= s_lb; d0 <= s_d; end
+    reg          second = 1'b0;                      // the word being accepted is the frame's second word
+    wire         pad   = s_eop && second && (s_lb < 6'd28);
+    wire [5:0]   s_lbp = pad ? 6'd28 : s_lb;
+    reg  [255:0] s_dp;
+    integer      pb;
+    always_comb begin s_dp = s_d; if (s_eop) for (pb = 0; pb < 32; pb = pb + 1) if (pb >= s_lb) s_dp[8*pb +: 8] = 8'd0; end
+    always @(posedge clk) if (adv) begin
+        v0 <= s_v; sop0 <= s_sop; eop0 <= s_eop; err0 <= s_err; lb0 <= s_lbp; d0 <= s_dp;
+        if (s_v) second <= s_sop;
+    end
     // stage 1: CRC full
     reg          v1 = 1'b0, sop1 = 1'b0, eop1 = 1'b0, err1 = 1'b0; reg [5:0] lb1 = 6'd32; reg [255:0] d1 = 256'd0;
     reg  [31:0]  crc = 32'hFFFF_FFFF;

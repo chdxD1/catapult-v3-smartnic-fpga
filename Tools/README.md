@@ -15,6 +15,7 @@ Run on the host that has the card in a PCIe slot and the on-board FT232H on USB.
 | `nic_prbs.py` | PRBS exchange with the ConnectX-4 Lx in mstlink test mode (`nicprbs`, `nicprbs50`) |
 | `bitw.py` | bump-in-the-wire status per side, knobs, captures, retimer (`bitw`) |
 | `bitw_test.sh` | end-to-end traffic test: the second NIC in a network namespace, ping / iperf3 through the card |
+| `vlan_test.sh` | VLAN table scenarios (pass, drop, swap, pop/push, untagged) with VLAN subinterfaces on both ends |
 | `flash_dump.py`, `eeprom_dump.py` | configuration flash and board EEPROM readers (`flashdump`, `telemetry`) |
 | `u22_sweep.py` | experiment with the U22 level shifter GPIOs (`telemetry`) |
 

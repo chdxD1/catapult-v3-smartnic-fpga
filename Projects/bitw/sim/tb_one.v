@@ -31,29 +31,29 @@ module tb_one;   // one frame through tx_mac -> pcs_tx -> lanes -> align -> rx_m
         @(negedge clk); sv = 0;
     end endtask
     // checker: compare received bytes with fb[], count per-length failures
-    integer rpos = 0, bad = 0, k2, got_frames = 0, cur_len = 0, fails = 0;
+    integer rpos = 0, bad = 0, k2, got_frames = 0, cur_len = 0, exp_len = 0, fails = 0;
     reg frame_bad = 0;
     always @(posedge clk) if (fv) begin
         if (fsop) begin rpos = 0; frame_bad = 0; end
         for (k2 = 0; k2 < 32; k2 = k2 + 1) if (!feop || k2 < flb) begin
-            if (rpos >= cur_len || fd[8*k2 +: 8] !== fb[rpos]) frame_bad = 1;
+            if (rpos >= exp_len || fd[8*k2 +: 8] !== ((rpos < cur_len) ? fb[rpos] : 8'h00)) frame_bad = 1;
             rpos = rpos + 1;
         end
         if (feop) begin
             got_frames = got_frames + 1;
-            if (rpos != cur_len || ferr) frame_bad = 1;
+            if (rpos != exp_len || ferr) frame_bad = 1;
             if (frame_bad) begin fails = fails + 1; $display("len %0d: BAD (got %0d bytes, err %b)", cur_len, rpos, ferr); end
         end
     end
     integer len, prevcnt;
     initial begin
         wait (aal); repeat (20) @(posedge clk);
-        for (len = 60; len <= 140; len = len + 1) begin
-            cur_len = len; prevcnt = got_frames;
+        for (len = 33; len <= 140; len = len + 1) begin
+            cur_len = len; exp_len = (len < 60) ? 60 : len; prevcnt = got_frames;
             send_frame(len); repeat (120) @(posedge clk);
             if (got_frames != prevcnt + 1) begin fails = fails + 1; $display("len %0d: no frame received", len); end
         end
-        $display("sweep 60..140: %0d failures, rx frames %0d crc_err %0d short %0d", fails, nf, ncrc, nshort);
+        $display("sweep 33..140: %0d failures, rx frames %0d crc_err %0d short %0d", fails, nf, ncrc, nshort);
         $finish;
     end
 endmodule
