@@ -127,13 +127,15 @@ module rx_mac (
     wire [31:0] crc_full, crc_out;
     crc32_256 u_crc (.crc_in(w_sop ? 32'hFFFF_FFFF : crc), .data(w_d), .nbytes(w_eop ? w_lb : 6'd32), .crc_full(crc_full));
     crc32_fin u_fin (.crc_full(crc_q), .nbytes(nb_q), .crc_out(crc_out));
-    reg        bad_q = 1'b0;
+    reg        bad_q = 1'b0, fin_v2 = 1'b0;
+    reg [31:0] fin_q = 32'd0;
     always @(posedge clk) begin
-        fin_v <= w_v && w_eop;
+        fin_v <= w_v && w_eop; fin_v2 <= fin_v;
         if (w_v) begin crc <= crc_full; crc_q <= crc_full; nb_q <= w_eop ? w_lb : 6'd32; end
-        if (fin_v) bad_q <= (crc_out != 32'hDEBB_20E3);
+        if (fin_v) fin_q <= crc_out;                                  // finalisation (33-way mux of XOR networks) registered,
+        if (fin_v2) bad_q <= (fin_q != 32'hDEBB_20E3);                // compare one cycle later: bad_q is valid 3 cycles after the eop word
     end
-    // two delay stages so that bad_q is settled when the (stripped) eop word comes out
+    // two delay stages so that bad_q is settled when the (stripped) eop word comes out (it reaches stage 3 three cycles after w_eop)
     reg          d1v = 1'b0, d1sop = 1'b0, d1eop = 1'b0, d2v = 1'b0, d2sop = 1'b0, d2eop = 1'b0, d1fe = 1'b0, d2fe = 1'b0;
     reg  [5:0]   d1lb = 6'd32, d2lb = 6'd32;
     reg  [255:0] d1d = 256'd0, d2d = 256'd0;

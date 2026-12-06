@@ -49,7 +49,7 @@ The ConnectX-4 Lx's PCIe x8 leaves the card on the OCuLink connector, which is t
 - `Driver/` a small kernel module that binds to our endpoint (PCI `1172:ca7a`, subsystem ID = bitstream), exposes the Avalon I2C masters as `/dev/i2c-N` and the temperatures as hwmon, so `sensors` and `i2cdetect` just work.
 
 ## Build and program
-Quartus Prime Standard 25.1 (the Arria 10 GX 1150 needs a licence). `Tools/build.sh <project> [revision]` regenerates the Platform Designer system from the `.tcl` when it changed and compiles; `Tools/program.sh <sof>` converts to SVF, removes the PCIe device, loads over JTAG with the system OpenOCD and rescans the bus. The designs contain an internal power-on reset for the PCIe hard IP, so no reboot is needed between loads. Compile times are 6 to 25 minutes depending on the project.
+Quartus Prime Standard 25.1 (the Arria 10 GX 1150 needs a licence). `Tools/build.sh <project> [revision]` regenerates the Platform Designer system from the `.tcl` when it changed and compiles; `Tools/program.sh <sof>` converts to SVF, removes the PCIe device, loads over JTAG with the system OpenOCD and rescans the bus. The designs contain an internal power-on reset for the PCIe hard IP, so no reboot is needed between loads. Compile times are 6 to 28 minutes depending on the project.
 
 ## TODO
 - hardware ARP/ND responder for the anycast gateway, punt rate limiting
