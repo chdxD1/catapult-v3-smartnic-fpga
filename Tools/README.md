@@ -15,8 +15,10 @@ Run on the host that has the card in a PCIe slot and the on-board FT232H on USB.
 | `nic_prbs.py` | PRBS exchange with the ConnectX-4 Lx in mstlink test mode (`nicprbs`, `nicprbs50`) |
 | `bitw.py` | `bitw` status per side (links, MAC, forwarding, editor, FIFOs), knobs, captures, retimer, and the lookup tables (`--vtep/--vlan/--vni/--mac/--nh/--route/--default`, `--load topo.json`, `--tables-clear`) |
 | `bitw_test.sh` | end-to-end traffic test: the second NIC in a network namespace, ping / iperf3 through the card |
+| `evpnd.py` | EVPN control-plane daemon: runs in the gateway namespace next to FRR, mirrors the kernel state (bridges, FDB, neighbours, VRF routes) into the card's tables via netlink events; `--once`, `--dry-run`, `-v` |
+| `evpn_frr.sh` | the full thing: FRR instances for the gateway, a far leaf (Linux VXLAN) and a BGP-speaking workload, each in its namespace (bind-mounted `/etc/frr` and `/run/frr` per instance), `evpnd.py` as a transient systemd unit; `setup`, `ping`, `iperf`, `bgp`, `log`, `status`, `clean`, `all` |
 | `evpn_test.sh` | EVPN topology in namespaces: two workload VLANs and the gateway behind the control VLAN on the host NIC, a Linux VXLAN L2VNI and L3VNI on the far NIC; `setup`, `ping`, `iperf`, `status`, `clean`, `all` |
 | `flash_dump.py`, `eeprom_dump.py` | configuration flash and board EEPROM readers (`flashdump`, `telemetry`) |
 | `u22_sweep.py` | experiment with the U22 level shifter GPIOs (`telemetry`) |
 
-All Python tools map BAR0 through sysfs and need root. The Quartus environment is expected in `~/intelFPGA/env.sh`.
+All Python tools map BAR0 through sysfs and need root; `evpnd.py` additionally needs `python3-pyroute2`, `evpn_frr.sh` the `frr` package. The Quartus environment is expected in `~/intelFPGA/env.sh`.

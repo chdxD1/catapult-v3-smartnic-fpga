@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""evpnd - keeps the bitw lookup tables equal to the kernel forwarding state of the gateway namespace.
+
+FRR (zebra + bgpd, EVPN) runs in the gateway namespace behind the control VLAN and programs the kernel the usual Linux
+way; this daemon watches netlink and mirrors the result into the card:
+
+  kernel (gateway namespace)                                   card table
+  --------------------------------------------------------     ------------------------------------------------
+  bridge brX  with ports ctl.V (VLAN sub-device) + vxlanN   -> VLAN V: l2vni N, vrf (bridge's master), svi (bridge IP)
+                                                               VNI N -> L2, VID V
+  bridge brY  with port vxlanM, master vrf                  -> VNI M -> L3, vrf        (the VRF's L3VNI)
+  FDB entry MAC on ctl.V (learned from punted frames)       -> MAC (V, MAC) local
+  FDB entry MAC dev vxlanN dst IP (type-2 from FRR)         -> MAC (V, MAC) remote via VTEP(IP)
+  route in the VRF table via gateway G dev brY (L3VNI)      -> route -> next hop remote (VTEP of RMAC, L3VNI, RMAC)
+  route in the VRF table via gateway G dev brX (SVI)        -> route -> next hop local (V, MAC of G) / remote via L2VNI
+  neighbour G on brX (ARP)                                  -> route G/32 -> next hop local (V, MAC)
+  connected / unresolved / anything else                    -> punt;  blackhole -> drop
+  VTEP IP                                                   -> VTEP entry (IP, MAC of the underlay next hop)
+
+BUM traffic is replicated by the kernel (punt copy -> bridge -> vxlan device -> remote VTEPs), so the hardware flood
+VTEP is left unset. Everything is recomputed from a fresh dump after each netlink event (debounced) and diffed against
+the state file bitw.py keeps, so only changed entries are written.
+
+  sudo ip netns exec gw tools/evpnd.py [--my-ip IP] [--ctl-vid 4000] [--once] [--dry-run] [-v]
+"""
+import argparse, importlib.util, ipaddress, os, select, socket, subprocess, sys, time
+from pyroute2 import IPRoute
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("bitw", os.path.join(HERE, "bitw.py"))
+bitw = importlib.util.module_from_spec(spec); spec.loader.exec_module(bitw)
+AF_BRIDGE = 7
+NUD_VALID = 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x80      # reachable stale delay probe noarp permanent
+NUD_PERMANENT = 0x80
+RTN_UNICAST, RTN_BLACKHOLE = 1, 6
+ZERO_MAC = "00:00:00:00:00:00"
+
+def log(*a): print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+class Kernel:
+    """one snapshot of the gateway namespace, interpreted as the EVPN model above"""
+    def __init__(self, ipr, my_ip, ctl_vid, verbose=False):
+        self.warn = []
+        links = {l["index"]: l for l in ipr.get_links()}
+        self.name = {i: l.get_attr("IFLA_IFNAME") for i, l in links.items()}
+        kind, data, master, link, mac = {}, {}, {}, {}, {}
+        for i, l in links.items():
+            li = l.get_attr("IFLA_LINKINFO")
+            kind[i] = li.get_attr("IFLA_INFO_KIND") if li else None
+            data[i] = li.get_attr("IFLA_INFO_DATA") if li else None
+            master[i] = l.get_attr("IFLA_MASTER"); link[i] = l.get_attr("IFLA_LINK"); mac[i] = l.get_attr("IFLA_ADDRESS")
+        addrs = {}
+        for a in ipr.get_addr(family=socket.AF_INET):
+            addrs.setdefault(a["index"], []).append((a.get_attr("IFA_ADDRESS"), a["prefixlen"]))
+        # VTEP IP and control interface
+        vx_local = {data[i].get_attr("IFLA_VXLAN_LOCAL") for i in links if kind[i] == "vxlan" and data[i]} - {None}
+        self.my_ip = my_ip or (sorted(vx_local)[0] if vx_local else None)
+        if not self.my_ip: raise SystemExit("no VTEP IP (--my-ip, or a vxlan device with 'local')")
+        self.ctl = next((i for i, al in addrs.items() if any(a == self.my_ip for a, _ in al)), None)
+        if self.ctl is None: raise SystemExit(f"no interface carries the VTEP IP {self.my_ip}")
+        self.gw_mac = mac[self.ctl]
+        self.ctl_vid = ctl_vid if ctl_vid is not None else (data[self.ctl].get_attr("IFLA_VLAN_ID") if kind[self.ctl] == "vlan" else 0)
+        # VRFs: table id -> index 1.. (default VRF/main table = 0)
+        self.vrf_table = {i: data[i].get_attr("IFLA_VRF_TABLE") for i in links if kind[i] == "vrf"}
+        self.vrf_idx = {254: 0}
+        for i in sorted(self.vrf_table, key=lambda i: self.name[i]):
+            self.vrf_idx[self.vrf_table[i]] = len(self.vrf_idx)
+        self.vrf_of_link = {i: self.vrf_idx.get(self.vrf_table[master[i]]) if master[i] in self.vrf_table else 0 for i in links}
+        # bridges -> bridge domains
+        self.l2 = {}      # bridge ifindex -> dict(vid, vni, vxlan, port, vrf, svi)
+        self.l3 = {}      # bridge ifindex -> dict(vni, vxlan, vrf)
+        self.vxlan_bd = {}  # vxlan ifindex -> bridge ifindex
+        self.port_bd = {}   # ctl.V ifindex -> bridge ifindex
+        for b in links:
+            if kind[b] != "bridge": continue
+            ports = [i for i in links if master[i] == b]
+            vp = [i for i in ports if kind[i] == "vlan" and link[i] == self.ctl]
+            xp = [i for i in ports if kind[i] == "vxlan"]
+            vrf = self.vrf_of_link[b]; svi = next((a for a, _ in addrs.get(b, [])), None)
+            if vp:
+                vid = data[vp[0]].get_attr("IFLA_VLAN_ID"); vni = data[xp[0]].get_attr("IFLA_VXLAN_ID") if xp else 0
+                self.l2[b] = dict(vid=vid, vni=vni, vxlan=xp[0] if xp else None, port=vp[0], vrf=vrf, svi=svi)
+                self.port_bd[vp[0]] = b
+                if xp: self.vxlan_bd[xp[0]] = b
+                if len(vp) > 1 or len(xp) > 1: self.warn.append(f"{self.name[b]}: more than one VLAN/vxlan port, using {self.name[vp[0]]}/{self.name[xp[0]] if xp else '-'}")
+            elif xp and master[b] in self.vrf_table:
+                self.l3[b] = dict(vni=data[xp[0]].get_attr("IFLA_VXLAN_ID"), vxlan=xp[0], vrf=vrf); self.vxlan_bd[xp[0]] = b
+        self.l3_of_vrf = {d["vrf"]: b for b, d in self.l3.items()}
+        # neighbours: IPv4 per (ifindex, ip) -> mac ; bridge FDB
+        self.neigh = {}
+        for n in ipr.get_neighbours(family=socket.AF_INET):
+            ip = n.get_attr("NDA_DST"); m = n.get_attr("NDA_LLADDR")
+            if n["state"] & NUD_VALID and m and ip and not ipaddress.IPv4Address(ip).is_multicast and not int(m[:2], 16) & 1:
+                self.neigh[(n["ifindex"], ip)] = (m, n["state"])
+        self.fdb_local = {}    # (bridge, mac) -> True
+        self.fdb_remote = {}   # (vxlan ifindex, mac) -> remote ip
+        for n in ipr.get_neighbours(family=AF_BRIDGE):
+            m = n.get_attr("NDA_LLADDR"); i = n["ifindex"]; dst = n.get_attr("NDA_DST")
+            if not m or m == ZERO_MAC or m == self.gw_mac: continue
+            if i in self.vxlan_bd and dst: self.fdb_remote[(i, m)] = dst
+            elif i in self.port_bd and not n["state"] & NUD_PERMANENT: self.fdb_local[(self.port_bd[i], m)] = True
+        # routes per VRF table
+        self.routes = []   # (vrf idx, network, gateway, oif, type)
+        for r in ipr.get_routes(family=socket.AF_INET):
+            tbl = r.get_attr("RTA_TABLE") or r["table"]
+            if tbl not in self.vrf_idx or r["type"] not in (RTN_UNICAST, RTN_BLACKHOLE): continue
+            dst = r.get_attr("RTA_DST") or "0.0.0.0"
+            hops = [(r.get_attr("RTA_GATEWAY"), r.get_attr("RTA_OIF"))]
+            mp = r.get_attr("RTA_MULTIPATH")
+            if mp: hops = [(h.get_attr("RTA_GATEWAY"), h["oif"]) for h in mp]
+            self.routes.append((self.vrf_idx[tbl], ipaddress.IPv4Network(f"{dst}/{r['dst_len']}"), hops, r["type"]))
+        self.ipr = ipr
+
+    def underlay_mac(self, ip):
+        """MAC of the underlay next hop towards a VTEP (directly connected or via the gateway of its route)"""
+        try:
+            rt = self.ipr.route("get", dst=ip)[0]; gw = rt.get_attr("RTA_GATEWAY") or ip; oif = rt.get_attr("RTA_OIF")
+        except Exception: gw, oif = ip, self.ctl
+        n = self.neigh.get((oif, gw))
+        return n[0] if n else None
+
+class Mirror:
+    def __init__(self, tables, dry=False, verbose=False):
+        self.tb = tables; self.dry = dry; self.verbose = verbose
+        self.vtep_idx = {v["ip"]: int(k) for k, v in tables.st["vtep"].items()}
+        self.nh_idx = {(v["type"], v["vid"], v["dmac"], v["vtep"], v["vni"]): int(k) for k, v in tables.st["nh"].items()}
+        self.probed = {}
+
+    def vtep(self, ip, want):
+        if ip not in self.vtep_idx:
+            used = set(self.vtep_idx.values()); self.vtep_idx[ip] = next(i for i in range(256) if i not in used)
+        want["vtep"][str(self.vtep_idx[ip])] = dict(ip=ip)   # mac filled in later
+        return self.vtep_idx[ip]
+
+    def desired(self, k):
+        """compute the wanted contents of every table from a kernel snapshot"""
+        want = {t: {} for t in ("vlan", "mac", "vni", "vtep", "route", "default", "nh")}
+        nh_keys = {}   # next hops used this round; indices stay stable across rounds (table slot 0 = punt)
+        def nh(typ, vid=0, dmac=ZERO_MAC, vtep=0, vni=0):
+            if typ == "punt": return 0
+            key = (typ, vid, dmac, vtep, vni)
+            if key not in nh_keys:
+                if key not in self.nh_idx:
+                    used = set(self.nh_idx.values()); self.nh_idx[key] = next(i for i in range(1, 4096) if i not in used)
+                nh_keys[key] = self.nh_idx[key]
+            return nh_keys[key]
+        for b, d in k.l2.items():
+            l3 = 1 if d["svi"] else 0
+            want["vlan"][str(d["vid"])] = dict(l3=l3, punt=0, vrf=d["vrf"], l2vni=d["vni"], svi=d["svi"] or "0.0.0.0", flood=None)
+            if d["vni"]: want["vni"][str(d["vni"])] = dict(l3=False, vid=d["vid"], vrf=0)
+        for b, d in k.l3.items():
+            want["vni"][str(d["vni"])] = dict(l3=True, vid=0, vrf=d["vrf"])
+        for (b, m) in k.fdb_local:
+            if b in k.l2: want["mac"][f"{k.l2[b]['vid']}/{m}"] = dict(remote=None, vid=k.l2[b]["vid"])
+        for (x, m), ip in k.fdb_remote.items():
+            b = k.vxlan_bd[x]
+            if b in k.l2: want["mac"][f"{k.l2[b]['vid']}/{m}"] = dict(remote=self.vtep(ip, want), vid=0)
+        def resolve(vrf, gw, oif):
+            """next hop index for a route via gateway gw on interface oif (None = unresolved -> punt)"""
+            if gw is None: return 0
+            n = k.neigh.get((oif, gw))
+            if not n: return None
+            dmac = n[0]
+            if oif in k.l3:
+                d = k.l3[oif]; ip = k.fdb_remote.get((d["vxlan"], dmac))
+                if not ip: return None
+                return nh("remote", vtep=self.vtep(ip, want), vni=d["vni"], dmac=dmac)
+            if oif in k.l2:
+                d = k.l2[oif]; ip = k.fdb_remote.get((d["vxlan"], dmac)) if d["vxlan"] else None
+                if ip: return nh("remote", vtep=self.vtep(ip, want), vni=d["vni"], dmac=dmac)
+                return nh("local", vid=d["vid"], dmac=dmac)
+            return 0
+        for vrf, net, hops, typ in k.routes:
+            if 0 < net.prefixlen < 8: k.warn.append(f"vrf {vrf} {net}: prefix lengths 1..7 unsupported, skipped"); continue
+            idx = 3 if typ == RTN_BLACKHOLE else None
+            if typ != RTN_BLACKHOLE:
+                for gw, oif in hops:
+                    r = resolve(vrf, gw, oif)
+                    if r is not None: idx = r; break
+                if idx is None:
+                    idx = 0
+                    if self.verbose: k.warn.append(f"vrf {vrf} {net}: next hop unresolved -> punt")
+            if idx == 3: idx = nh("drop")
+            if net.prefixlen == 0: want["default"][str(vrf)] = dict(nh=idx)
+            else: want["route"][f"{vrf}/{net}"] = dict(nh=idx)
+        for (oif, ip), (dmac, st) in k.neigh.items():
+            if oif not in k.l2: continue
+            d = k.l2[oif]; key = f"{d['vrf']}/{ip}/32"
+            if key in want["route"] or not d["svi"]: continue
+            rip = k.fdb_remote.get((d["vxlan"], dmac)) if d["vxlan"] else None
+            want["route"][key] = dict(nh=nh("remote", vtep=self.vtep(rip, want), vni=d["vni"], dmac=dmac) if rip else nh("local", vid=d["vid"], dmac=dmac))
+        for (typ, vid, dmac, vtep, vni), idx in nh_keys.items():
+            want["nh"][str(idx)] = dict(type=typ, vid=vid, dmac=dmac, vtep=vtep, vni=vni)
+        self.nh_idx = dict(nh_keys)   # forget unused next hops
+        for i, v in want["vtep"].items():
+            m = k.underlay_mac(v["ip"])
+            if not m:
+                k.warn.append(f"VTEP {v['ip']}: underlay next hop unresolved"); m = ZERO_MAC
+                if time.time() - self.probed.get(v["ip"], 0) > 5:
+                    self.probed[v["ip"]] = time.time(); subprocess.Popen(["ping", "-c", "1", "-W", "1", v["ip"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            v["mac"] = m
+        self.vtep_idx = {v["ip"]: int(i) for i, v in want["vtep"].items()}   # forget unused VTEPs
+        return want
+
+    def apply(self, want):
+        """write the difference between the state file and the wanted state; returns number of changes"""
+        cur = self.tb.st; n = 0
+        def same(a, b): return {x: y for x, y in a.items() if x != "slot"} == b
+        def chg(t, key, v, delete=False):
+            nonlocal n; n += 1
+            log(f"  {'-' if delete else '+'} {t} {key} {'' if delete else v}")
+            if self.dry: return
+            tb = self.tb
+            if t == "vtep": tb.vtep(int(key), v.get("ip", "0.0.0.0"), v.get("mac", ZERO_MAC), delete=delete)
+            elif t == "nh": tb.nh(int(key), v.get("type", "punt"), v.get("vid", 0), v.get("dmac", ZERO_MAC), v.get("vtep", 0), v.get("vni", 0), delete=delete)
+            elif t == "vlan": tb.vlan(int(key), 0 if delete else 1, v.get("l3", 0), v.get("punt", 0), v.get("vrf", 0), v.get("l2vni", 0), v.get("svi", "0.0.0.0"), v.get("flood"))
+            elif t == "vni": tb.vni(int(key), v.get("l3", False), v.get("vid", 0), v.get("vrf", 0), delete=delete)
+            elif t == "mac":
+                bd, mac = key.split("/"); tb.mac(int(bd), mac, v.get("remote"), v.get("vid", 0), delete=delete)
+            elif t == "route":
+                vrf, pfx = key.split("/", 1); tb.route(int(vrf), pfx, v.get("nh", 0), delete=delete)
+            elif t == "default": tb.default(int(key), v.get("nh", 0), delete=delete)
+        # deletes first (routes before next hops, MACs before VTEPs), then adds (VTEPs and next hops before their users)
+        for t in ("route", "default", "mac", "vni", "vlan", "nh", "vtep"):
+            for key in list(cur[t]):
+                if key not in want[t]: chg(t, key, cur[t][key], delete=True)
+        for t in ("vtep", "nh", "vlan", "vni", "mac", "route", "default"):
+            for key, v in want[t].items():
+                if key not in cur[t] or not same(cur[t][key], v):
+                    try: chg(t, key, v)
+                    except SystemExit as e: log(f"  ! {t} {key}: {e}")
+        return n
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--my-ip", dest="myip", help="local VTEP IP (default: 'local' of the vxlan devices)")
+    ap.add_argument("--ctl-vid", dest="ctlvid", type=int, help="control VLAN (default: VLAN id of the interface carrying the VTEP IP)")
+    ap.add_argument("--once", action="store_true", help="sync once and exit"); ap.add_argument("--dry-run", action="store_true", dest="dry", help="print, do not write")
+    ap.add_argument("--no-clear", action="store_true", dest="noclear", help="trust the state file instead of clearing the tables at start")
+    ap.add_argument("--interval", type=float, default=10.0, help="periodic resync (s)"); ap.add_argument("-v", action="store_true", dest="verbose")
+    a = ap.parse_args()
+    b = bitw.t.Bar0(bitw.t.find_device())
+    if b.rd(0x40) != bitw.SYSID: sys.exit(f"sysid 0x{b.rd(0x40):08x}: not the bitw bitstream")
+    tb = bitw.Tables(b)
+    if not a.noclear and not a.dry: tb.clear(); log("tables cleared")
+    ipr = IPRoute(); ipr.bind()
+    mir = Mirror(tb, a.dry, a.verbose); first = True
+    while True:
+        k = Kernel(ipr, a.myip, a.ctlvid, a.verbose)
+        if first:
+            if not a.dry:
+                tb.load({"gw_mac": k.gw_mac, "my_ip": k.my_ip, "ctl": [k.ctl_vid, 0], "punt": 1, "fwd": 1}, b)
+            log(f"gateway MAC {k.gw_mac}  VTEP IP {k.my_ip}  control VLAN {k.ctl_vid} on {k.name[k.ctl]}  VRFs {k.vrf_idx}  "
+                f"L2 BDs {[(k.name[b], d['vid'], d['vni']) for b, d in k.l2.items()]}  L3VNIs {[(k.name[b], d['vni'], d['vrf']) for b, d in k.l3.items()]}")
+            first = False
+        want = mir.desired(k)
+        n = mir.apply(want)
+        for w in k.warn: log("  !", w)
+        if n: log(f"{n} change(s)")
+        if a.once: break
+        # wait for netlink events, debounce, periodic resync
+        deadline = time.time() + a.interval; dirty = False
+        while True:
+            to = (0.2 if dirty else max(0.0, deadline - time.time()))
+            r, _, _ = select.select([ipr.fileno()], [], [], to)
+            if r:
+                try: ipr.get()
+                except Exception: pass
+                dirty = True; continue
+            break   # quiet for 0.2 s after an event, or the periodic deadline
+
+if __name__ == "__main__":
+    main()

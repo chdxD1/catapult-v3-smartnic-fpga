@@ -12,6 +12,7 @@
   sudo tools/bitw.py --nh 1 local 200 02:00:00:00:02:20   |   --nh 2 remote 0 20001 00:11:22:33:44:dd   |   --nh 0 punt
   sudo tools/bitw.py --route 1 192.168.82.20/32 1   |   --default 1 0
   sudo tools/bitw.py --load topo.json         # everything above from one file (see evpn_test.sh)
+  tools/evpnd.py keeps the tables equal to the kernel state of the gateway namespace (FRR EVPN control plane).
 After a power cycle the QSFP retimer is back at 25G: sudo tools/bitw.py --retimer-rate 10.3125 (never read the DAC EEPROM at 0x50).
 Register map and table layouts: bitw_sys.tcl, fwd.v. Hashes are zlib crc32 of the little-endian key (two ways: crc[10:0] / crc[26:16]).
 """
@@ -92,9 +93,11 @@ class Tables:
         e = (vni & 0xFFFFFF) | 1 << 24 | (1 if l3 else 0) << 25 | (vid & 0xFFF) << 28 | (vrf & 255) << 40
         self.write(TBL["vni0"] + w, idx, e)
         self.st["vni"][keyname] = dict(slot=[w, idx], l3=l3, vid=vid, vrf=vrf); self.save()
-    def vtep(self, idx, ip, mac):
-        self.write(TBL["vtep"], idx, ip2int(ip) | mac2int(mac) << 32)
-        self.st["vtep"][str(idx)] = dict(ip=ip, mac=mac); self.save()
+    def vtep(self, idx, ip="0.0.0.0", mac="00:00:00:00:00:00", delete=False):
+        self.write(TBL["vtep"], idx, 0 if delete else ip2int(ip) | mac2int(mac) << 32)
+        if delete: self.st["vtep"].pop(str(idx), None)
+        else: self.st["vtep"][str(idx)] = dict(ip=ip, mac=mac)
+        self.save()
     def route(self, vrf, prefix, nh=0, delete=False):
         net = ipaddress.IPv4Network(prefix, strict=False); ln = net.prefixlen; keyname = f"{vrf}/{net}"
         if ln == 0: return self.default(vrf, nh, delete)
@@ -114,10 +117,12 @@ class Tables:
         if delete: self.st["default"].pop(str(vrf), None)
         else: self.st["default"][str(vrf)] = dict(nh=nh)
         self.save()
-    def nh(self, idx, typ, vid=0, dmac="00:00:00:00:00:00", vtep=0, vni=0):
+    def nh(self, idx, typ="punt", vid=0, dmac="00:00:00:00:00:00", vtep=0, vni=0, delete=False):
         e = NH_TYPES[typ] | (vid & 0xFFF) << 4 | mac2int(dmac) << 16 | (vtep & 255) << 64 | (vni & 0xFFFFFF) << 72
-        self.write(TBL["nh"], idx, e)
-        self.st["nh"][str(idx)] = dict(type=typ, vid=vid, dmac=dmac, vtep=vtep, vni=vni); self.save()
+        self.write(TBL["nh"], idx, 0 if delete else e)
+        if delete: self.st["nh"].pop(str(idx), None)
+        else: self.st["nh"][str(idx)] = dict(type=typ, vid=vid, dmac=dmac, vtep=vtep, vni=vni)
+        self.save()
     def load(self, cfg, b):
         if "gw_mac" in cfg: m = mac2int(cfg["gw_mac"]); b.wr(GLB["gwmaclo"], m & 0xFFFFFFFF); b.wr(GLB["gwmachi"], m >> 32)
         if "my_ip" in cfg: b.wr(GLB["myip"], ip2int(cfg["my_ip"]))

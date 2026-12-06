@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# VXLAN EVPN with a real control plane: FRR (BGP EVPN) in the gateway namespace, tools/evpnd.py mirroring the kernel
+# state into the card. Topology on this host (PC with the card):
+#   NIC side (ConnectX-4 Lx PF $NIC: workload VLANs + control VLAN 4000):
+#     ns gw   leaf control plane behind the control VLAN: ctl (VLAN 4000, MAC = anycast gateway MAC) 192.168.90.1 = VTEP;
+#             per L2VNI a VLAN-unaware bridge brV = {ctl.V, vxlanV} in vrf1 with the anycast gateway SVI IP;
+#             br20001 = {vxlan20001} in vrf1 = L3VNI (own MAC = router MAC). FRR 'gw' (AS 65001): EVPN to far, IPv4 to the workload wl.
+#     ns wl   v100 192.168.81.10/24 MAC 02:00:00:00:01:10, FRR 'wl' (AS 65010) advertises 10.77.0.0/24 to the gateway
+#     ns wl2  v200 192.168.82.20/24 MAC 02:00:00:00:02:20 (plain host)
+#   fabric side (ConnectX-3 in ns far = remote leaf, Linux software VXLAN):
+#     $CX3 192.168.90.2/24; brf100 = {vx100 (VNI 10100), veth to ns fh} with the same anycast gateway 192.168.81.1 / MAC;
+#     brf20001 = {vx20001 (VNI 20001)}; both in vrfF; lo5 10.5.5.5/8. FRR 'far' (AS 65002).
+#     ns fh   host behind far: 192.168.81.2/24 MAC 02:00:00:00:0f:02
+# Usage: tools/evpn_frr.sh setup|ping|iperf|status|bgp|log|clean|all
+set -euo pipefail
+cd "$(dirname "$0")"
+NIC=${NIC:-enp1s0np0}; FAR=far; HERE=$(pwd)
+detect_cx3() { local d n drv; for d in /sys/class/net/*; do n=${d##*/}; case $n in *d1) continue;; esac; drv=$(readlink -f "$d/device/driver" 2>/dev/null || true); [ "${drv##*/}" = mlx4_core ] && { echo "$n"; return 0; }; done; return 0; }
+CX3=${CX3:-$(detect_cx3)}
+[ -n "$CX3" ] || CX3=$(sudo ip netns exec $FAR sh -c 'for d in /sys/class/net/*; do n=${d##*/}; case $n in *d1) continue;; esac; drv=$(readlink -f "$d/device/driver" 2>/dev/null || true); [ "${drv##*/}" = mlx4_core ] && { echo "$n"; break; }; done' 2>/dev/null || true)
+[ -n "$CX3" ] || { echo "no ConnectX-3 port found (set CX3=...)" >&2; exit 1; }
+B=./bitw.py
+GWMAC=02:ca:7a:00:00:10; RTMAC=02:ca:7a:00:00:11; WL1MAC=02:00:00:00:01:10; WL2MAC=02:00:00:00:02:20; FHMAC=02:00:00:00:0f:02
+ns() { sudo ip netns exec "$@"; }
+clean() {
+  sudo systemctl stop evpnd 2>/dev/null || true
+  for n in gw far wl; do sudo systemctl stop frr@$n 2>/dev/null || true; frr_stop $n; done
+  for n in wl wl2 gw fh; do sudo ip netns del $n 2>/dev/null || true; done
+  for v in v100 v200 ctl; do sudo ip link del $v 2>/dev/null || true; done
+  if ip netns list | grep -q "^$FAR"; then
+    for v in vx100 vx20001 fh0 brf100 brf20001 lo5 vrfF f100 f200; do ns $FAR ip link del $v 2>/dev/null || true; done
+    ns $FAR ip addr flush dev $CX3 2>/dev/null || true
+  else
+    sudo ip netns add $FAR; sudo ip link set $CX3 netns $FAR
+  fi
+  sudo ip addr flush dev $NIC; sudo ip link set $NIC mtu 1600; sudo ip link set $NIC up
+  sudo $B --fwd 0 --punt 0 >/dev/null
+}
+# FRR instances: `ip netns exec` gives the process tree a private mount namespace, so each instance gets its own
+# directories bind-mounted over /etc/frr and /run/frr (the daemons keep their standard paths; no pathspace needed).
+FRRNS=/var/lib/frrns
+frrns() { local n=$1; shift; sudo ip netns exec $n sh -c "mount --bind $FRRNS/$n/run /run/frr && mount --bind $FRRNS/$n/etc /etc/frr && exec \"\$@\"" -- "$@"; }
+vty() { local n=$1; shift; frrns $n vtysh "$@"; }
+frr_stop() { local n=$1; [ -d $FRRNS/$n/run ] && ip netns list | grep -q "^$n" && frrns $n /usr/lib/frr/frrinit.sh stop >/dev/null 2>&1 || true
+  ip netns list | grep -q "^$n" && sudo ip netns pids $n | xargs -r sudo kill 2>/dev/null || true; }
+frr_instance() {  # name, config on stdin
+  local n=$1
+  sudo tee /tmp/frr_$n.conf >/dev/null
+  sudo bash -c "mkdir -p $FRRNS/$n/run $FRRNS/$n/etc && sed -e 's/^bgpd=no/bgpd=yes/' /etc/frr/daemons > $FRRNS/$n/etc/daemons &&
+    mv /tmp/frr_$n.conf $FRRNS/$n/etc/frr.conf && echo 'service integrated-vtysh-config' > $FRRNS/$n/etc/vtysh.conf &&
+    chown -R frr:frr $FRRNS/$n && chmod 750 $FRRNS/$n/run $FRRNS/$n/etc && chmod 640 $FRRNS/$n/etc/*"
+  frrns $n /usr/lib/frr/frrinit.sh start >/dev/null 2>&1 </dev/null
+}
+setup() {
+  clean
+  # ---- far: remote leaf (software VXLAN) with host fh behind it
+  ns $FAR ip link set lo up; ns $FAR ip link set $CX3 mtu 1600 up; ns $FAR ip addr add 192.168.90.2/24 dev $CX3
+  ns $FAR ip link add vrfF type vrf table 1001; ns $FAR ip link set vrfF up
+  ns $FAR ip link add brf100 type bridge; ns $FAR ip link set brf100 address $GWMAC mtu 1500 master vrfF up; ns $FAR ip addr add 192.168.81.1/24 dev brf100
+  ns $FAR ip link add vx100 type vxlan id 10100 local 192.168.90.2 dstport 4789 nolearning
+  ns $FAR ip link set vx100 mtu 1500 master brf100 up; ns $FAR bridge link set dev vx100 learning off
+  sudo ip netns add fh; ns $FAR ip link add fh0 type veth peer name fh1 netns fh
+  ns $FAR ip link set fh0 master brf100 up
+  ns fh ip link set lo up; ns fh ip link set fh1 address $FHMAC up; ns fh ip addr add 192.168.81.2/24 dev fh1; ns fh ip route add default via 192.168.81.1
+  ns $FAR ip link add brf20001 type bridge; ns $FAR ip link set brf20001 master vrfF up
+  ns $FAR ip link add vx20001 type vxlan id 20001 local 192.168.90.2 dstport 4789 nolearning; ns $FAR ip link set vx20001 master brf20001 up
+  ns $FAR ip link add lo5 type dummy; ns $FAR ip link set lo5 master vrfF up; ns $FAR ip addr add 10.5.5.5/8 dev lo5
+  ns $FAR sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv4.tcp_l3mdev_accept=1 net.ipv4.udp_l3mdev_accept=1
+  # ---- gw: the leaf's control plane behind the control VLAN
+  sudo ip netns add gw
+  sudo ip link add link $NIC name ctl type vlan id 4000; sudo ip link set ctl netns gw
+  ns gw ip link set lo up; ns gw ip link set ctl address $GWMAC mtu 1554 up; ns gw ip addr add 192.168.90.1/24 dev ctl
+  ns gw ip link add vrf1 type vrf table 1001; ns gw ip link set vrf1 up
+  for v in 100:81 200:82; do vid=${v%:*}; net=${v#*:}
+    ns gw ip link add br$vid type bridge ageing_time 36000000; ns gw ip link set br$vid address $GWMAC mtu 1500 master vrf1 up
+    ns gw ip addr add 192.168.$net.1/24 dev br$vid
+    ns gw ip link add link ctl name ctl.$vid type vlan id $vid; ns gw ip link set ctl.$vid master br$vid up
+    ns gw ip link add vxlan$vid type vxlan id 10$vid local 192.168.90.1 dstport 4789 nolearning
+    ns gw ip link set vxlan$vid mtu 1500 master br$vid up; ns gw bridge link set dev vxlan$vid learning off
+  done
+  # the L3VNI's SVI needs a MAC of its own (the RMAC in type-2/type-5 routes); FRR drops routes whose RMAC is one of its SVI MACs
+  ns gw ip link add br20001 type bridge; ns gw ip link set br20001 address $RTMAC master vrf1 up
+  ns gw ip link add vxlan20001 type vxlan id 20001 local 192.168.90.1 dstport 4789 nolearning; ns gw ip link set vxlan20001 master br20001 up
+  ns gw sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
+  # ---- workloads
+  for w in wl:100:81:10:$WL1MAC wl2:200:82:20:$WL2MAC; do
+    IFS=: read -r n vid net host mac <<<"$w"
+    sudo ip netns add $n; sudo ip link add link $NIC name v$vid type vlan id $vid; sudo ip link set v$vid netns $n
+    ns $n ip link set lo up; ns $n ip link set v$vid address $mac mtu 1500 up; ns $n ip addr add 192.168.$net.$host/24 dev v$vid; ns $n ip route add default via 192.168.$net.1
+  done
+  ns wl ip link add d0 type dummy; ns wl ip link set d0 up; ns wl ip addr add 10.77.0.1/24 dev d0
+  # ---- FRR
+  frr_instance gw <<CFG
+frr defaults datacenter
+hostname gw
+log syslog informational
+!
+vrf vrf1
+ vni 20001
+exit-vrf
+!
+router bgp 65001
+ bgp router-id 192.168.90.1
+ no bgp ebgp-requires-policy
+ no bgp default ipv4-unicast
+ neighbor 192.168.90.2 remote-as 65002
+ !
+ address-family l2vpn evpn
+  neighbor 192.168.90.2 activate
+  advertise-all-vni
+ exit-address-family
+exit
+!
+router bgp 65001 vrf vrf1
+ bgp router-id 192.168.90.1
+ no bgp ebgp-requires-policy
+ neighbor 192.168.81.10 remote-as 65010
+ !
+ address-family ipv4 unicast
+  redistribute connected
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+ exit-address-family
+exit
+CFG
+  frr_instance far <<CFG
+frr defaults datacenter
+hostname far
+log syslog informational
+!
+vrf vrfF
+ vni 20001
+exit-vrf
+!
+router bgp 65002
+ bgp router-id 192.168.90.2
+ no bgp ebgp-requires-policy
+ no bgp default ipv4-unicast
+ neighbor 192.168.90.1 remote-as 65001
+ !
+ address-family l2vpn evpn
+  neighbor 192.168.90.1 activate
+  advertise-all-vni
+ exit-address-family
+exit
+!
+router bgp 65002 vrf vrfF
+ bgp router-id 192.168.90.2
+ no bgp ebgp-requires-policy
+ !
+ address-family ipv4 unicast
+  redistribute connected
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+ exit-address-family
+exit
+CFG
+  frr_instance wl <<CFG
+frr defaults datacenter
+hostname wl
+log syslog informational
+!
+router bgp 65010
+ bgp router-id 10.77.0.1
+ no bgp ebgp-requires-policy
+ neighbor 192.168.81.1 remote-as 65001
+ !
+ address-family ipv4 unicast
+  redistribute connected
+ exit-address-family
+exit
+CFG
+  # ---- the card follows the gw kernel
+  sudo $B --side n --clear >/dev/null; sudo $B --side q --clear >/dev/null
+  sudo rm -f /tmp/evpnd.log
+  sudo systemd-run --unit evpnd --collect -p StandardOutput=append:/tmp/evpnd.log -p StandardError=append:/tmp/evpnd.log \
+    ip netns exec gw $HERE/evpnd.py -v >/dev/null
+  sleep 2; cat /tmp/evpnd.log
+}
+p() { local n=$1 dst=$2 what=$3; if ns $n ping -c 4 -i 0.2 -W 1 $dst >/dev/null 2>&1; then echo "OK    $what ($n -> $dst)"; else echo "FAIL  $what ($n -> $dst)"; fi; }
+pings() {
+  p wl  192.168.81.1  "workload -> anycast gateway SVI (punt + inject)"
+  p wl2 192.168.82.1  "workload 2 -> anycast gateway SVI"
+  p gw  192.168.90.2  "gateway underlay -> far (inject to fabric, raw punt back)"
+  p wl  192.168.81.2  "L2VNI 10100: workload -> host behind far (type-2 MAC -> remote MAC entry, act 5)"
+  p fh  192.168.81.10 "L2VNI 10100: host behind far -> workload (decap, act 6)"
+  p wl  192.168.82.20 "routing between local VLANs on the card (neighbour-derived /32 routes, act 7)"
+  p wl2 192.168.81.10 "routing between local VLANs, other direction"
+  p wl  10.5.5.5      "type-5 10/8 from far -> route into the L3VNI (act 8)"
+  p wl2 10.5.5.5      "same from VLAN 200, return through the L3VNI (act 7 on a decapsulated frame)"
+  p fh  192.168.82.20 "far -> workload via the L3VNI (symmetric IRB)"
+  p fh  10.77.0.1     "far -> prefix the workload advertised over BGP (type-5 -> L3VNI -> local next hop)"
+  p wl2 10.77.0.1     "VLAN 200 -> workload-advertised prefix (BGP route, local next hop)"
+}
+iperf() {
+  for t in "wl 192.168.81.2 fh L2VNI" "wl 192.168.82.20 wl2 routed-hairpin" "wl2 10.5.5.5 far L3VNI" "fh 192.168.82.20 wl2 L3VNI-inbound" "fh 10.77.0.1 wl BGP-prefix-inbound"; do
+    set -- $t; (ns $3 iperf3 -s -1 >/dev/null 2>&1 &); sleep 1
+    echo "--- TCP $4: $1 -> $2"; ns $1 iperf3 -c $2 -t 4 2>&1 | grep -E "receiver" || echo "iperf failed"
+  done
+}
+bgp() {
+  vty gw -c "show bgp l2vpn evpn summary" -c "show bgp vrf vrf1 ipv4 unicast summary" -c "show evpn vni" -c "show evpn mac vni all" -c "show evpn arp-cache vni all" -c "show ip route vrf vrf1"
+  echo "--- far"; vty far -c "show bgp l2vpn evpn summary" -c "show ip route vrf vrfF"
+  echo "--- wl"; vty wl -c "show bgp ipv4 unicast summary"
+}
+case "${1:-}" in
+  setup) setup ;;
+  ping) pings ;;
+  iperf) iperf ;;
+  bgp) bgp ;;
+  log) cat /tmp/evpnd.log ;;
+  status) sudo $B | grep -E "^side|^gateway|fwd:|editor|rx_mac|fifo \(" | cut -c1-170; sudo $B --tables ;;
+  clean) clean ;;
+  all) setup; sleep 20; pings; iperf; sudo $B | grep -E "^side|^gateway|fwd:|editor|rx_mac|fifo \(" | cut -c1-170 ;;
+  *) echo "usage: $0 setup|ping|iperf|status|bgp|log|clean|all" ;;
+esac
