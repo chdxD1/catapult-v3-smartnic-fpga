@@ -9,8 +9,9 @@
 //             VLAN entry missing -> drop;  punt_all -> punt (push control tag, h)
 //             dst = gateway MAC: IPv4 with routing enabled and not to the SVI address and TTL > 1 -> route in the VLAN's VRF
 //               (next hop local -> h act 7; remote -> x act 8 into the L3VNI; punt/miss -> punt); everything else -> punt
-//             broadcast/multicast -> VXLAN flood to the VLAN's flood VTEP (x) + punt copy (h)
-//             unicast: MAC hit remote -> x act 5 (L2VNI); hit local -> h pass; miss -> flood VTEP
+//             broadcast/multicast -> VXLAN flood (x, replicated on the fabric TX side to every VTEP of the VLAN's flood
+//               list, fw_repl) + punt copy (h)
+//             unicast: MAC hit remote -> x act 5 (L2VNI); hit local -> h pass; miss -> flood (no punt copy)
 //             IPv6 is routed the same way (16 hash tables for the prefix lengths in L6 + default); link-local and multicast
 //               destinations and the SVI's own addresses (/128 punt routes from the host) are punted
 //  Fabric     IPv4 to my VTEP IP, UDP 4789: VNI miss -> drop
@@ -44,7 +45,7 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     output wire [5:0]   olb,
     output wire [255:0] od,
     output wire         en_x, en_h,
-    output wire [185:0] desc_x, desc_h,
+    output wire [198:0] desc_x, desc_h,                 // {flood list idx[12:1], replicate[0]} ++ {len, dcp, rmac, rip, dmac, vni, pcp, vid, act}
     // activity bitmaps and learn FIFO (NIC side; toggles come from the host clock domain)
     input  wire [7:0]   act_addr,                   // 32-bit word: 0..127 MAC slots {way, index}, 128..143 /32 route slots, 144..159 /128 route slots
     input  wire         act_cap, learn_pop,
@@ -170,7 +171,7 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
         vni_hit_p[4] <= vni_hit; vni_l3_p[4] <= vni_l3; vni_vid_p[4] <= vni_vid; vni_vrf_p[4] <= vni_vrf;
         for (k = 5; k <= NP; k = k + 1) begin vni_hit_p[k] <= vni_hit_p[k-1]; vni_l3_p[k] <= vni_l3_p[k-1]; vni_vid_p[k] <= vni_vid_p[k-1]; vni_vrf_p[k] <= vni_vrf_p[k-1]; end
     end
-    // --- VLAN (4096 x 80: [0] valid [1] l3_en [2] punt_all [3] flood_v [15:8] flood_vtep [23:16] vrf [47:24] l2vni [79:48] svi_ip) ---
+    // --- VLAN (4096 x 80: [0] valid [1] l3_en [2] punt_all [3] flood_v [15:4] flood list start (table 12) [23:16] vrf [47:24] l2vni [79:48] svi_ip) ---
     wire [11:0] bd3 = SIDE_N[0] ? `C_VID0(pc[3]) : vni_vid;
     reg  [11:0] a_vlan = 0;
     wire [79:0] q_vlan;
@@ -325,11 +326,11 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     reg  [95:0] NH_p [14:NP];
     initial for (k = 14; k <= NP; k = k + 1) NH_p[k] = 0;
     always @(posedge clk) begin NH_p[14] <= NH; for (k = 15; k <= NP; k = k + 1) NH_p[k] <= NH_p[k-1]; end
-    // --- VTEP (256 x 80: [31:0] ip [79:32] mac) --- index chosen at P13: next hop's for routed frames, else MAC entry's, else flood
+    // --- VTEP (256 x 80: [31:0] ip [79:32] mac) --- index chosen at P13: next hop's for routed frames, else the MAC entry's (floods take theirs from the flood list)
     wire [CW-1:0] c13 = pc[13];
     wire        l3path13 = SIDE_N[0] ? (`C_DMAC(c13) == gw_mac) && (`C_IP4(c13) || `C_IP6(c13))
                                      : (`C_VX(c13) && (vni_l3_p[13] || (`C_IDMAC(c13) == gw_mac)) && (`C_IIP4(c13) || `C_IIP6(c13)));
-    wire [7:0]  vtep_sel = l3path13 ? NH[71:64] : (mac_hit_p[13] && mac_rem_p[13]) ? mac_vtep_p[13] : E_p[13][15:8];
+    wire [7:0]  vtep_sel = l3path13 ? NH[71:64] : mac_vtep_p[13];
     reg  [7:0]  a_vtep = 0;
     wire [79:0] q_vtep;
     always @(posedge clk) a_vtep <= vtep_sel;                                                   // P14 address
@@ -355,6 +356,7 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     endfunction
     reg          r_en_x, r_en_h;
     reg  [171:0] r_dx, r_dh;
+    reg  [12:0]  r_fx;                                    // x copy: {flood list start, replicate}
     reg  [2:0]   r_cnt;                                   // counter select: 0 none 1 punt 2 inject 3 flood 4 l2 5 l3 6 drop 7 dcp
     reg          r_miss;
     wire         ip_n    = `C_IP4(c) || `C_IP6(c);                            // routable families (outer / inner)
@@ -366,8 +368,10 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     wire         l3ok    = e_l3 && !to_me && !nort6 && (ttl_eff > 8'd1) && l3_hit_p[16] && (nh_type == 2'd1 || nh_type == 2'd2);
     wire [171:0] PUNT_H  = D(4'd3, ctl_vid, ctl_pcp, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0);
     wire [171:0] ENCAP_X = D(4'd5, 12'd0, 3'd0, e_l2vni, 48'd0, vt_ip, vt_mac, 1'b0);
+    wire [171:0] FLOOD_X = D(4'd5, 12'd0, 3'd0, e_l2vni, 48'd0, 32'd0, 48'd0, 1'b0);          // VTEP IP/MAC filled in per copy by fw_repl
+    wire [12:0]  FLOOD_FX = {e[15:4], 1'b1};
     always @* begin
-        r_en_x = 1'b0; r_en_h = 1'b0; r_dx = 172'd0; r_dh = 172'd0; r_cnt = 3'd0; r_miss = 1'b0;
+        r_en_x = 1'b0; r_en_h = 1'b0; r_dx = 172'd0; r_dh = 172'd0; r_fx = 13'd0; r_cnt = 3'd0; r_miss = 1'b0;
         if (!fwd_en) begin r_en_x = 1'b1; r_dx = D(4'd0, 12'd0, 3'd0, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); end
         else if (SIDE_N[0]) begin
             if (`C_CTL(c) && punt_en) begin                                    // inject: pop control tag
@@ -382,10 +386,10 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
                 end else if (ip_n && e_l3 && l3_hit_p[16] && nh_type == 2'd3 && !to_me && !nort6) r_cnt = 3'd6;   // route says drop
                 else begin r_en_h = 1'b1; r_dh = PUNT_H; r_cnt = 3'd1; end
             end else if (`C_BCAST(c)) begin
-                r_en_x = e_flood; r_dx = ENCAP_X; r_en_h = punt_en; r_dh = PUNT_H; r_cnt = 3'd3;
+                r_en_x = e_flood; r_dx = FLOOD_X; r_fx = FLOOD_FX; r_en_h = punt_en; r_dh = PUNT_H; r_cnt = 3'd3;
             end else if (mac_hit_p[16] && mac_rem_p[16]) begin r_en_x = 1'b1; r_dx = ENCAP_X; r_cnt = 3'd4; end
             else if (mac_hit_p[16]) begin r_en_h = 1'b1; r_dh = D(4'd0, 12'd0, 3'd0, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); r_cnt = 3'd4; end
-            else begin r_en_x = e_flood; r_dx = ENCAP_X; r_cnt = e_flood ? 3'd3 : 3'd6; end
+            else begin r_en_x = e_flood; r_dx = FLOOD_X; r_fx = FLOOD_FX; r_cnt = e_flood ? 3'd3 : 3'd6; end
         end else begin
             if (!`C_VX(c)) begin r_en_x = 1'b1; r_dx = D(4'd3, ctl_vid, ctl_pcp, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); r_cnt = 3'd1; end
             else if (!vni_hit_p[16]) begin r_cnt = 3'd6; r_miss = 1'b1; end
@@ -405,10 +409,10 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
         end
     end
     // ---------------- result FIFO (written at P16, read by the delayed stream) ----------------
-    (* ramstyle = "logic" *) reg [347:0] rf [0:15];
+    (* ramstyle = "logic" *) reg [358:0] rf [0:15];      // {en_x, en_h, fx[12:0], dx[171:0], dh[171:0]}
     reg  [3:0]   rf_w = 0, rf_r = 0;
     initial for (k = 0; k < 16; k = k + 1) rf[k] = 0;
-    wire [347:0] rf_head = rf[rf_r];
+    wire [358:0] rf_head = rf[rf_r];
     // ---------------- delay line ----------------
     reg          dv [0:DLY-1]; reg dsop [0:DLY-1]; reg deop [0:DLY-1]; reg derr [0:DLY-1]; reg [5:0] dlb [0:DLY-1]; reg [255:0] dd [0:DLY-1];
     initial for (k = 0; k < DLY; k = k + 1) begin dv[k] = 0; dsop[k] = 0; deop[k] = 0; derr[k] = 0; dlb[k] = 0; dd[k] = 0; end
@@ -427,7 +431,7 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     always @(posedge clk) begin
         sync_clr <= {sync_clr[1:0], clr};
         if (pv[16]) begin
-            rf[rf_w] <= {r_cnt, r_miss, r_en_x, r_en_h, r_dx, r_dh}; rf_w <= rf_w + 4'd1;
+            rf[rf_w] <= {r_en_x, r_en_h, r_fx, r_dx, r_dh}; rf_w <= rf_w + 4'd1;
             case (r_cnt) 3'd1: c_punt <= c_punt + 1; 3'd2: c_inject <= c_inject + 1; 3'd3: c_flood <= c_flood + 1; 3'd4: c_l2 <= c_l2 + 1;
                          3'd5: c_l3 <= c_l3 + 1; 3'd6: c_drop <= c_drop + 1; 3'd7: c_dcp <= c_dcp + 1; default: ; endcase
             if (r_miss) c_miss <= c_miss + 1;
@@ -467,8 +471,8 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
         if (sync_clr[1] ^ sync_clr[2]) begin lw <= 0; lr <= 0; c_ldrop <= 0; recent0 <= 0; recent1 <= 0; recent2 <= 0; recent3 <= 0; end
     end
     assign learn_q = {lw != lr, 3'd0, lq[lr[3:0]]};
-    assign en_x = rf_head[345]; assign en_h = rf_head[344];
-    assign desc_x = {len, rf_head[343:172]}; assign desc_h = {len, rf_head[171:0]};
+    assign en_x = rf_head[358]; assign en_h = rf_head[357];
+    assign desc_x = {rf_head[356:344], len, rf_head[343:172]}; assign desc_h = {13'd0, len, rf_head[171:0]};
     assign dbg = {rf_under, c_ldrop, rf_w, rf_r};
     assign n_punt = c_punt; assign n_inject = c_inject; assign n_flood = c_flood; assign n_l2 = c_l2; assign n_l3 = c_l3; assign n_drop = c_drop; assign n_dcp = c_dcp; assign n_miss = c_miss;
 endmodule

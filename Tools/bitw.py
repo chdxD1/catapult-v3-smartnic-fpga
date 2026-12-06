@@ -6,7 +6,8 @@
   sudo tools/bitw.py --fwd 1 --punt 1 --gw-mac 02:ca:7a:00:00:10 --my-ip 192.168.90.1 --ctl 4000 0
   sudo tools/bitw.py --tables-clear           # zero every table (both sides' copies) and the local state file
   sudo tools/bitw.py --vtep 0 192.168.90.2 7c:fe:90:b4:b5:80
-  sudo tools/bitw.py --vlan 100 l3=1 vrf=1 l2vni=10100 svi=192.168.81.1 flood=0
+  sudo tools/bitw.py --vlan 100 l3=1 vrf=1 l2vni=10100 svi=192.168.81.1
+  sudo tools/bitw.py --flood 100 192.168.90.2,192.168.90.3   # BUM flood list of VLAN 100 (VTEP IPs; MACs from the VTEP entries) | --flood-del 100
   sudo tools/bitw.py --vni 10100 l2 100   |   --vni 20001 l3 1
   sudo tools/bitw.py --mac 100 00:00:00:00:00:a1 remote 0   |   --mac 100 02:00:00:00:01:10 local 100
   sudo tools/bitw.py --nh 1 local 200 02:00:00:00:02:20   |   --nh 2 remote 0 20001 00:11:22:33:44:dd   |   --nh 0 punt
@@ -23,18 +24,19 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("qsfp40am", os.path.join(HERE, "qsfp40am.py"))
 q = importlib.util.module_from_spec(spec); spec.loader.exec_module(q)
 t = q.t
-SYSID = 0xCA7A000F
+SYSID = 0xCA7A0010
 SIDE = {"n": 0x400, "q": 0x700}
 CAP = {"n": 0x10000, "q": 0x20000}
 RATE = {"n": 201.416, "q": 161.133}
 REG = {"lctl": 0x00, "lstat": 0x10, "freq": 0x20, "am": 0x60, "bad": 0xA0, "blk": 0xE0, "align": 0x120, "amg": 0x130,
        "rxf": 0x140, "rxcrc": 0x150, "rxctrl": 0x160, "rxshort": 0x170, "fin": 0x180, "fdrop": 0x190, "flvl": 0x1A0, "fout": 0x1B0,
        "txf": 0x1C0, "txpz": 0x1D0, "txg": 0x1E0, "fl2": 0x1F0, "fdrp": 0x200, "fl3": 0x210, "fdcp": 0x220, "fmiss": 0x230, "txdbg": 0x240, "ffdbg": 0x250,
-       "punt": 0x260, "inject": 0x270, "flood": 0x280, "ef": 0x290, "edrop": 0x2A0, "eenc": 0x2B0, "edec": 0x2C0, "fdbg": 0x2D0}
+       "punt": 0x260, "inject": 0x270, "flood": 0x280, "ef": 0x290, "edrop": 0x2A0, "eenc": 0x2B0, "edec": 0x2C0, "fdbg": 0x2D0, "rcop": 0x2E0, "rdrop": 0x2F0}
 GLB = {"gwmaclo": 0xC0, "gwmachi": 0xD0, "ctl": 0xE0, "hin": 0xF0, "hdrop": 0x100, "hlvl": 0x110, "hout": 0x120,
        "myip": 0x130, "twaddr": 0x140, "twd0": 0x150, "twd1": 0x160, "twd2": 0x170, "twd3": 0x190, "twgo": 0x1A0,
        "actaddr": 0x1B0, "actctl": 0x1C0, "actq": 0x1D0, "learnhi": 0x1E0, "learnlo": 0x1F0}
-TBL = {"vlan": 0, "mac0": 1, "mac1": 2, "vni0": 3, "vni1": 4, "vtep": 5, "route": 6, "default": 7, "nh": 8, "rt6lo": 9, "rt6hi": 10, "default6": 11}
+TBL = {"vlan": 0, "mac0": 1, "mac1": 2, "vni0": 3, "vni1": 4, "vtep": 5, "route": 6, "default": 7, "nh": 8, "rt6lo": 9, "rt6hi": 10, "default6": 11, "flood": 12}
+FLOOD_SLOTS = 4096
 L6 = [32, 36, 40, 44, 48, 52, 56, 60, 64, 80, 96, 112, 120, 124, 127, 128]      # IPv6 prefix lengths with a hash table (fwd.v L6)
 STATE = "/var/tmp/bitw_tables.json"
 NH_TYPES = {"punt": 0, "local": 1, "remote": 2, "drop": 3}
@@ -54,7 +56,7 @@ class Tables:
         self.b = b
         try: self.st = json.load(open(STATE))
         except Exception: self.st = {}
-        for k in ("vlan", "mac", "vni", "vtep", "route", "default", "nh", "route6", "default6"): self.st.setdefault(k, {})
+        for k in ("vlan", "mac", "vni", "vtep", "route", "default", "nh", "route6", "default6", "flood"): self.st.setdefault(k, {})
     def save(self): json.dump(self.st, open(STATE, "w"), indent=1)
     def write(self, table, index, data):
         b = self.b
@@ -62,16 +64,43 @@ class Tables:
         b.wr(GLB["twaddr"], (table << 28) | (index & 0xFFFF))
         b.wr(GLB["twgo"], b.rd(GLB["twgo"]) ^ 1)
     def clear(self):
-        for tb, n in ((0, 4096), (1, 2048), (2, 2048), (3, 512), (4, 512), (5, 256), (6, 25 * 512), (7, 256), (8, 4096), (9, 1), (10, 16 * 512), (11, 256)):
+        for tb, n in ((0, 4096), (1, 2048), (2, 2048), (3, 512), (4, 512), (5, 256), (6, 25 * 512), (7, 256), (8, 4096), (9, 1), (10, 16 * 512), (11, 256), (12, FLOOD_SLOTS)):
             for i in range(n): self.write(tb, i, 0)
-        self.st = {k: {} for k in ("vlan", "mac", "vni", "vtep", "route", "default", "nh", "route6", "default6")}; self.save()
+        self.st = {k: {} for k in ("vlan", "mac", "vni", "vtep", "route", "default", "nh", "route6", "default6", "flood")}; self.save()
     # ---- entries ----
     def vlan(self, vid, valid=1, l3=0, punt=0, vrf=0, l2vni=0, svi="0.0.0.0", flood=None):
+        """flood = start slot of the VLAN's flood list (table 12); None = the list programmed with flood() for this VLAN, if any"""
+        fl = self.st["flood"].get(str(vid))
+        if flood is None and fl and fl["n"]: flood = fl["start"]
         fv = 1 if flood is not None else 0; fidx = flood or 0
-        e = (valid & 1) | (l3 & 1) << 1 | (punt & 1) << 2 | fv << 3 | (fidx & 255) << 8 | (vrf & 255) << 16 | (l2vni & 0xFFFFFF) << 24 | ip2int(svi) << 48
+        e = (valid & 1) | (l3 & 1) << 1 | (punt & 1) << 2 | fv << 3 | (fidx & 0xFFF) << 4 | (vrf & 255) << 16 | (l2vni & 0xFFFFFF) << 24 | ip2int(svi) << 48
         self.write(TBL["vlan"], vid, e if valid else 0)
         if valid: self.st["vlan"][str(vid)] = dict(l3=l3, punt=punt, vrf=vrf, l2vni=l2vni, svi=svi, flood=flood)
         else: self.st["vlan"].pop(str(vid), None)
+        self.save()
+    def flood(self, vid, entries, delete=False):
+        """BUM flood list of a VLAN: entries = [(vtep ip, underlay mac)], programmed as a contiguous run in table 12 (the last
+        entry flagged); the VLAN entry is rewritten to point at it. Runs are allocated first-fit and kept while the list only
+        changes contents; a list that grows past its run moves to a new run before the old one is freed."""
+        key = str(vid); old = self.st["flood"].get(key); n = 0 if delete else len(entries)
+        used = set()
+        for k, f in self.st["flood"].items():
+            if k != key: used.update(range(f["start"], f["start"] + f["n"]))
+        def fits(start, n): return start + n <= FLOOD_SLOTS and not any(s in used for s in range(start, start + n))
+        if n == 0: start = None
+        elif old and fits(old["start"], n): start = old["start"]
+        else:
+            start = next((s for s in range(1, FLOOD_SLOTS) if fits(s, n)), None)
+            if start is None: raise SystemExit(f"flood list {vid}: no run of {n} free slots")
+        for i, (ip, mac) in enumerate([] if n == 0 else entries):
+            self.write(TBL["flood"], start + i, ip2int(ip) | mac2int(mac) << 32 | 1 << 80 | (1 if i == n - 1 else 0) << 81)
+        if n: self.st["flood"][key] = dict(start=start, n=n, list=[[ip, mac] for ip, mac in entries])
+        else: self.st["flood"].pop(key, None)
+        v = self.st["vlan"].get(key)
+        if v: self.vlan(vid, 1, v["l3"], v["punt"], v["vrf"], v["l2vni"], v["svi"], None)          # points at the new run (or none)
+        if old:                                                                                     # free what the new run does not reuse
+            for s in range(old["start"], old["start"] + old["n"]):
+                if start is None or not (start <= s < start + n): self.write(TBL["flood"], s, 0)
         self.save()
     def _way(self, kind, key, nways_idx):
         """pick the way for a hashed key: existing entry, else a free slot (way 0 preferred)"""
@@ -186,6 +215,7 @@ class Tables:
             c = b.rd(GLB["ctl"]); c = (c & ~0x7FFF) | (cfg["ctl"][0] & 0xFFF) | ((cfg["ctl"][1] & 7) << 12 if len(cfg["ctl"]) > 1 else 0); b.wr(GLB["ctl"], c)
         for v in cfg.get("vteps", []): self.vtep(v["idx"], v["ip"], v["mac"])
         for v in cfg.get("vlans", []): self.vlan(v["vid"], 1, v.get("l3", 0), v.get("punt", 0), v.get("vrf", 0), v.get("l2vni", 0), v.get("svi", "0.0.0.0"), v.get("flood"))
+        for v in cfg.get("floods", []): self.flood(v["vid"], [(e["ip"], e["mac"]) for e in v["list"]])
         for v in cfg.get("vnis", []): self.vni(v["vni"], v.get("l3", False), v.get("vid", 0), v.get("vrf", 0))
         for v in cfg.get("nhs", []): self.nh(v["idx"], v["type"], v.get("vid", 0), v.get("dmac", "00:00:00:00:00:00"), v.get("vtep", 0), v.get("vni", 0))
         for v in cfg.get("routes", []): self.route(v["vrf"], v["prefix"], v["nh"])
@@ -216,7 +246,8 @@ def status(b, s):
     fd = rd('fdbg')
     print(f"  fwd: L2 {rd('fl2')}  routed {rd('fl3')}  decap->vlan {rd('fdcp')}  punted {rd('punt')}  injected {rd('inject')}  flooded {rd('flood')}  dropped {rd('fdrp')} (table misses {rd('fmiss')})  result underflows {fd >> 16}"
           + (f"  learn FIFO drops {(fd >> 8) & 255}  head {'valid' if b.rd(GLB['learnhi']) >> 31 else 'empty'}" if s == "n" else ""))
-    print(f"  editor (this TX): frames {rd('ef')}  dropped {rd('edrop')}  encapsulated {rd('eenc')}  decapsulated {rd('edec')}" + (f"   hairpin fifo: in {b.rd(GLB['hin'])} drops {b.rd(GLB['hdrop'])} level {b.rd(GLB['hlvl'])} out {b.rd(GLB['hout'])}" if s == "n" else ""))
+    print(f"  editor (this TX): frames {rd('ef')}  dropped {rd('edrop')}  encapsulated {rd('eenc')}  decapsulated {rd('edec')}" + (f"   hairpin fifo: in {b.rd(GLB['hin'])} drops {b.rd(GLB['hdrop'])} level {b.rd(GLB['hlvl'])} out {b.rd(GLB['hout'])}" if s == "n"
+          else f"   BUM replicator: copies {rd('rcop')}  dropped: too long {rd('rdrop') >> 16} empty list {rd('rdrop') & 0xFFFF}"))
     td = rd('txdbg'); fdb = rd('ffdbg')
     print(f"  tx_mac: st {td & 3} holding {td >> 2 & 1} blocked {td >> 3 & 1} pz_pend {td >> 4 & 1} pz_act {td >> 5 & 1} inframe {td >> 6 & 1} gv {td >> 7 & 1} hold_q {td >> 16}   "
           f"fifo: used {fdb >> 19} full {fdb >> 15 & 1} tokfull {fdb >> 14 & 1} empty {fdb >> 13 & 1} tokempty {fdb >> 12 & 1} inframe {fdb >> 3 & 1} tokwait {fdb & 7}")
@@ -233,7 +264,8 @@ def main():
     ap.add_argument("--punt", type=int, choices=(0, 1), help="punt/inject enable"); ap.add_argument("--fwd", type=int, choices=(0, 1), help="forwarding (tables) enable; 0 = transparent pass-through")
     ap.add_argument("--tables-clear", action="store_true", dest="tclear", help="zero all tables")
     ap.add_argument("--tables", action="store_true", help="print the programmed entries (state file)")
-    ap.add_argument("--vlan", nargs="+", metavar="X", help="VID [l3=0|1 punt=0|1 vrf=N l2vni=N svi=IP flood=VTEPIDX]"); ap.add_argument("--vlan-del", type=int, metavar="VID")
+    ap.add_argument("--vlan", nargs="+", metavar="X", help="VID [l3=0|1 punt=0|1 vrf=N l2vni=N svi=IP flood=LISTSTART]"); ap.add_argument("--vlan-del", type=int, metavar="VID")
+    ap.add_argument("--flood", nargs=2, metavar=("VID", "IP,IP,..."), help="BUM flood list (VTEP IPs with VTEP entries)"); ap.add_argument("--flood-del", type=int, metavar="VID")
     ap.add_argument("--mac", nargs="+", metavar="X", help="BD MAC local VID | BD MAC remote VTEPIDX"); ap.add_argument("--mac-del", nargs=2, metavar=("BD", "MAC"))
     ap.add_argument("--vni", nargs=3, metavar=("VNI", "l2|l3", "VID|VRF")); ap.add_argument("--vni-del", type=int, metavar="VNI")
     ap.add_argument("--vtep", nargs=3, metavar=("IDX", "IP", "MAC"))
@@ -265,6 +297,13 @@ def main():
         kw = dict(kv.split("=", 1) for kv in a.vlan[1:]); fl = kw.get("flood")
         tb.vlan(int(a.vlan[0], 0), 1, int(kw.get("l3", 0)), int(kw.get("punt", 0)), int(kw.get("vrf", 0)), int(kw.get("l2vni", 0)), kw.get("svi", "0.0.0.0"), int(fl) if fl is not None else None); did_tables = True
     if a.vlan_del is not None: tb.vlan(a.vlan_del, 0); did_tables = True
+    if a.flood:
+        macs = {v["ip"]: v["mac"] for v in tb.st["vtep"].values()}
+        ips = [ip for ip in a.flood[1].split(",") if ip]
+        missing = [ip for ip in ips if ip not in macs]
+        if missing: sys.exit(f"no VTEP entry for {missing} (--vtep first)")
+        tb.flood(int(a.flood[0], 0), [(ip, macs[ip]) for ip in ips]); did_tables = True
+    if a.flood_del is not None: tb.flood(a.flood_del, [], delete=True); did_tables = True
     if a.vni: tb.vni(int(a.vni[0], 0), a.vni[1] == "l3", int(a.vni[2], 0) if a.vni[1] == "l2" else 0, int(a.vni[2], 0) if a.vni[1] == "l3" else 0); did_tables = True
     if a.vni_del is not None: tb.vni(a.vni_del, delete=True); did_tables = True
     if a.mac:

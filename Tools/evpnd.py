@@ -17,9 +17,11 @@ way; this daemon watches netlink and mirrors the result into the card:
   IPv6: the same (16 prefix-length tables, others expanded); local routes (SVI addresses) -> punt
   connected / unresolved / anything else                    -> punt;  blackhole -> drop
   VTEP IP                                                   -> VTEP entry (IP, MAC of the underlay next hop)
+  FDB entries 00:00:00:00:00:00 dev vxlanN dst IP (type-3)  -> flood list of VLAN V (hardware ingress replication of BUM)
 
-BUM traffic is replicated by the kernel (punt copy -> bridge -> vxlan device -> remote VTEPs), so the hardware flood
-VTEP is left unset. Feedback from the card: the learn FIFO ({vid, mac} of unknown or moved source MACs) becomes a
+BUM from the workloads is replicated by the card (one VXLAN copy per VTEP of the VLAN's flood list) and punted once; the
+kernel must not flood the punted copy back into the vxlan device (bridge port isolation on ctl.V and vxlanN, see
+evpn_frr.sh) - its own BUM (ARP/ND requests of the SVI) still goes through the vxlan device. Feedback from the card: the learn FIFO ({vid, mac} of unknown or moved source MACs) becomes a
 dynamic FDB entry on ctl.V (-> FRR advertises it, the next sync programs it); every --refresh seconds the activity
 bitmaps refresh the FDB entries (ageing) and the SVI neighbours (reachable) of the MACs / IPs seen as source. Everything is recomputed from a fresh dump after each netlink event (debounced) and diffed against
 the state file bitw.py keeps, so only changed entries are written.
@@ -103,8 +105,10 @@ class Kernel:
                 self.neigh[(n["ifindex"], ip)] = (m, n["state"])
         self.fdb_local = {}    # (bridge, mac) -> True
         self.fdb_remote = {}   # (vxlan ifindex, mac) -> remote ip
+        self.flood = {}        # vxlan ifindex -> set of remote VTEP ips (all-zero FDB entries = type-3 routes / static remote)
         for n in ipr.get_neighbours(family=AF_BRIDGE):
             m = n.get_attr("NDA_LLADDR"); i = n["ifindex"]; dst = n.get_attr("NDA_DST")
+            if m == ZERO_MAC and i in self.vxlan_bd and dst: self.flood.setdefault(i, set()).add(dst); continue
             if not m or m == ZERO_MAC or m == self.gw_mac: continue
             if i in self.vxlan_bd and dst: self.fdb_remote[(i, m)] = dst
             elif i in self.port_bd and not n["state"] & NUD_PERMANENT: self.fdb_local[(self.port_bd[i], m)] = True
@@ -145,7 +149,7 @@ class Mirror:
 
     def desired(self, k):
         """compute the wanted contents of every table from a kernel snapshot"""
-        want = {t: {} for t in ("vlan", "mac", "vni", "vtep", "route", "default", "route6", "default6", "nh")}
+        want = {t: {} for t in ("vlan", "mac", "vni", "vtep", "route", "default", "route6", "default6", "nh", "flood")}
         nh_keys = {}   # next hops used this round; indices stay stable across rounds (table slot 0 = punt)
         def nh(typ, vid=0, dmac=ZERO_MAC, vtep=0, vni=0):
             if typ == "punt": return 0
@@ -159,6 +163,8 @@ class Mirror:
             l3 = 1 if d["svi"] else 0
             want["vlan"][str(d["vid"])] = dict(l3=l3, punt=0, vrf=d["vrf"], l2vni=d["vni"], svi=d["svi"] or "0.0.0.0", flood=None)
             if d["vni"]: want["vni"][str(d["vni"])] = dict(l3=False, vid=d["vid"], vrf=0)
+            ips = sorted(k.flood.get(d["vxlan"], set()) - {k.my_ip}, key=ipaddress.ip_address) if d["vxlan"] else []
+            if ips: want["flood"][str(d["vid"])] = dict(list=[[ip, self.vtep(ip, want)] for ip in ips])   # VTEP index -> MAC below
         for b, d in k.l3.items():
             want["vni"][str(d["vni"])] = dict(l3=True, vid=0, vrf=d["vrf"])
         for (x, m), ip in k.fdb_remote.items():
@@ -214,12 +220,13 @@ class Mirror:
                     self.probed[v["ip"]] = time.time(); subprocess.Popen(["ping", "-c", "1", "-W", "1", v["ip"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             v["mac"] = m
         self.vtep_idx = {v["ip"]: int(i) for i, v in want["vtep"].items()}   # forget unused VTEPs
+        for f in want["flood"].values(): f["list"] = [[ip, want["vtep"][str(i)]["mac"]] for ip, i in f["list"]]
         return want
 
     def apply(self, want):
         """write the difference between the state file and the wanted state; returns number of changes"""
         cur = self.tb.st; n = 0
-        def same(a, b): return {x: y for x, y in a.items() if x not in ("slot", "slots")} == b
+        def same(a, b): return {x: y for x, y in a.items() if x not in ("slot", "slots", "start", "n", "flood")} == {x: y for x, y in b.items() if x != "flood"}
         def chg(t, key, v, delete=False):
             nonlocal n; n += 1
             log(f"  {'-' if delete else '+'} {t} {key} {'' if delete else v}")
@@ -227,7 +234,8 @@ class Mirror:
             tb = self.tb
             if t == "vtep": tb.vtep(int(key), v.get("ip", "0.0.0.0"), v.get("mac", ZERO_MAC), delete=delete)
             elif t == "nh": tb.nh(int(key), v.get("type", "punt"), v.get("vid", 0), v.get("dmac", ZERO_MAC), v.get("vtep", 0), v.get("vni", 0), delete=delete)
-            elif t == "vlan": tb.vlan(int(key), 0 if delete else 1, v.get("l3", 0), v.get("punt", 0), v.get("vrf", 0), v.get("l2vni", 0), v.get("svi", "0.0.0.0"), v.get("flood"))
+            elif t == "vlan": tb.vlan(int(key), 0 if delete else 1, v.get("l3", 0), v.get("punt", 0), v.get("vrf", 0), v.get("l2vni", 0), v.get("svi", "0.0.0.0"), None)
+            elif t == "flood": tb.flood(int(key), [] if delete else [tuple(e) for e in v["list"]], delete=delete)
             elif t == "vni": tb.vni(int(key), v.get("l3", False), v.get("vid", 0), v.get("vrf", 0), delete=delete)
             elif t == "mac":
                 bd, mac = key.split("/"); tb.mac(int(bd), mac, v.get("remote"), v.get("vid", 0), delete=delete)
@@ -238,10 +246,10 @@ class Mirror:
                 vrf, pfx = key.split("/", 1); tb.route6(int(vrf), pfx, v.get("nh", 0), delete=delete)
             elif t == "default6": tb.default6(int(key), v.get("nh", 0), delete=delete)
         # deletes first (routes before next hops, MACs before VTEPs), then adds (VTEPs and next hops before their users)
-        for t in ("route", "default", "route6", "default6", "mac", "vni", "vlan", "nh", "vtep"):
+        for t in ("route", "default", "route6", "default6", "mac", "vni", "flood", "vlan", "nh", "vtep"):
             for key in list(cur[t]):
                 if key not in want[t]: chg(t, key, cur[t][key], delete=True)
-        for t in ("vtep", "nh", "vlan", "vni", "mac", "route", "default", "route6", "default6"):
+        for t in ("vtep", "nh", "flood", "vlan", "vni", "mac", "route", "default", "route6", "default6"):
             for key, v in want[t].items():
                 if key not in cur[t] or not same(cur[t][key], v):
                     try: chg(t, key, v)

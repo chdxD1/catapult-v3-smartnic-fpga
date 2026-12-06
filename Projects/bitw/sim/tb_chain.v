@@ -12,23 +12,30 @@ module tb_chain;
     task tw; input [3:0] sel; input [15:0] addr; input [127:0] data; begin @(negedge clk_a); tw_we = 1; tw_sel = sel; tw_addr = addr; tw_data = data; @(negedge clk_a); tw_we = 0; end endtask
     // source
     reg sv = 0, ssop = 0, seop = 0; reg [5:0] slb = 32; reg [255:0] sd = 0;
-    wire cv, csop, ceop, cerr, en_x, en_h; wire [5:0] clb; wire [255:0] cd; wire [185:0] dx, dh; wire [31:0] cn [0:8];
+    wire cv, csop, ceop, cerr, en_x, en_h; wire [5:0] clb; wire [255:0] cd; wire [198:0] dx, dh; wire [31:0] cn [0:8];
     fwd #(.SIDE_N(1)) fw (.clk(clk_a), .clr(1'b0), .fwd_en(1'b1), .punt_en(1'b1), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
         .tw_we(tw_we), .tw_sel(tw_sel), .tw_addr(tw_addr), .tw_data(tw_data), .iv(sv), .isop(ssop), .ieop(seop), .ierr(1'b0), .ilb(slb), .id(sd),
         .ov(cv), .osop(csop), .oeop(ceop), .oerr(cerr), .olb(clb), .od(cd), .en_x(en_x), .en_h(en_h), .desc_x(dx), .desc_h(dh),
         .n_punt(cn[0]), .n_inject(cn[1]), .n_flood(cn[2]), .n_l2(cn[3]), .n_l3(cn[4]), .n_drop(cn[5]), .n_dcp(cn[6]), .n_miss(cn[7]), .dbg(cn[8]));
-    wire xv, xsop, xeop, xerr, xrdy; wire [5:0] xlb; wire [255:0] xd; wire [185:0] xdesc; wire [31:0] x_in, x_drop, x_lvl, x_out;
-    wire hv, hsop, heop, herr, hrdy; wire [5:0] hlb; wire [255:0] hd; wire [185:0] hdesc; wire [31:0] h_in, h_drop, h_lvl, h_out;
+    wire xv, xsop, xeop, xerr, xrdy; wire [5:0] xlb; wire [255:0] xd; wire [198:0] xdesc; wire [31:0] x_in, x_drop, x_lvl, x_out;
+    wire hv, hsop, heop, herr, hrdy; wire [5:0] hlb; wire [255:0] hd; wire [198:0] hdesc; wire [31:0] h_in, h_drop, h_lvl, h_out;
     fw_fifo fx (.wclk(clk_a), .wclr(1'b0), .iv(cv && en_x), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(dx), .n_in(x_in), .n_drop(x_drop), .n_level(x_lvl),
                 .rclk(clk_b), .rclr(1'b0), .ov(xv), .osop(xsop), .oeop(xeop), .oerr(xerr), .olb(xlb), .od(xd), .odesc(xdesc), .ordy(xrdy), .n_out(x_out), .dbg());
     fw_fifo fh (.wclk(clk_a), .wclr(1'b0), .iv(cv && en_h), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(dh), .n_in(h_in), .n_drop(h_drop), .n_level(h_lvl),
                 .rclk(clk_b), .rclr(1'b0), .ov(hv), .osop(hsop), .oeop(heop), .oerr(herr), .olb(hlb), .od(hd), .odesc(hdesc), .ordy(hrdy), .n_out(h_out), .dbg());
-    wire av, asop, aeop, aerr, ardy; wire [5:0] alb; wire [255:0] ad; wire [185:0] adesc;
-    fw_arb ar (.clk(clk_b), .v0(xv), .sop0(xsop), .eop0(xeop), .err0(xerr), .lb0(xlb), .d0(xd), .desc0(xdesc), .rdy0(xrdy),
+    // BUM replicator between the x FIFO and the arbiter (in hardware it sits in front of the fabric-side editor; here it shares the editor)
+    reg twb_we = 0; reg [3:0] twb_sel = 0; reg [15:0] twb_addr = 0; reg [127:0] twb_data = 0;
+    task twb; input [3:0] sel; input [15:0] addr; input [127:0] data; begin @(negedge clk_b); twb_we = 1; twb_sel = sel; twb_addr = addr; twb_data = data; @(negedge clk_b); twb_we = 0; end endtask
+    wire rv, rsop, reop, rerr, rrdy; wire [5:0] rlb; wire [255:0] rd; wire [198:0] rdesc; wire [31:0] r_cop, r_drop;
+    fw_repl rp (.clk(clk_b), .clr(1'b0), .tw_we(twb_we), .tw_sel(twb_sel), .tw_addr(twb_addr), .tw_data(twb_data),
+                .iv(xv), .isop(xsop), .ieop(xeop), .ierr(xerr), .ilb(xlb), .id(xd), .idesc(xdesc), .irdy(xrdy),
+                .ov(rv), .osop(rsop), .oeop(reop), .oerr(rerr), .olb(rlb), .od(rd), .odesc(rdesc), .ordy(rrdy), .n_copies(r_cop), .n_drop(r_drop));
+    wire av, asop, aeop, aerr, ardy; wire [5:0] alb; wire [255:0] ad; wire [198:0] adesc;
+    fw_arb ar (.clk(clk_b), .v0(rv), .sop0(rsop), .eop0(reop), .err0(rerr), .lb0(rlb), .d0(rd), .desc0(rdesc), .rdy0(rrdy),
                .v1(hv), .sop1(hsop), .eop1(heop), .err1(herr), .lb1(hlb), .d1(hd), .desc1(hdesc), .rdy1(hrdy),
                .ov(av), .osop(asop), .oeop(aeop), .oerr(aerr), .olb(alb), .od(ad), .odesc(adesc), .ordy(ardy));
     wire ev, esop, eeop, eerr, erdy; wire [5:0] elb; wire [255:0] ed; wire [31:0] e_f, e_drop, e_enc, e_dec;
-    frame_edit fe (.clk(clk_b), .clr(1'b0), .iv(av), .isop(asop), .ieop(aeop), .ierr(aerr), .ilb(alb), .id(ad), .idesc(adesc), .irdy(ardy),
+    frame_edit fe (.clk(clk_b), .clr(1'b0), .iv(av), .isop(asop), .ieop(aeop), .ierr(aerr), .ilb(alb), .id(ad), .idesc(adesc[185:0]), .irdy(ardy),
                    .my_mac(48'h02CA7A000001), .rt_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
                    .ov(ev), .osop(esop), .oeop(eeop), .oerr(eerr), .olb(elb), .od(ed), .ordy(erdy), .n_frames(e_f), .n_drop(e_drop), .n_encap(e_enc), .n_decap(e_dec));
     wire gb_v; wire [263:0] gb_d; wire gb_pop; wire [31:0] txb_nf;
@@ -84,8 +91,9 @@ module tb_chain;
     always @(posedge clk_b) if (fc_v && fc_eop && dbgn < 0) $display("t=%0t rx frame words %0d lb %0d", $time, wcount, fc_lb);
     initial begin
         repeat (3) @(negedge clk_a);
-        tw(0, 100, {48'd0, SVI100, 24'd10100, 8'd1, 8'd0, 4'd0, 1'b1, 1'b0, 1'b1, 1'b1});     // VLAN 100: valid l3 flood vtep0 vrf1
-        tw(0, 200, {48'd0, 32'hC0A85201, 24'd10200, 8'd1, 8'd0, 4'd0, 1'b1, 1'b0, 1'b1, 1'b1});
+        tw(0, 100, {48'd0, SVI100, 24'd10100, 8'd1, 12'd16, 1'b1, 1'b0, 1'b1, 1'b1});       // VLAN 100: valid l3 flood list at 16 vrf1
+        tw(0, 200, {48'd0, 32'hC0A85201, 24'd10200, 8'd1, 12'd0, 1'b0, 1'b0, 1'b1, 1'b1});
+        twb(12, 16, {46'd0, 1'b0, 1'b1, VTM, VTIP}); twb(12, 17, {46'd0, 1'b1, 1'b1, 48'h7CFE90B4B581, 32'hC0A85A03});   // two flood VTEPs
         tw(5, 0, {48'd0, VTM, VTIP});
         begin : macs reg [63:0] key; reg [31:0] h;
             key = {MA1, 4'd0, 12'd100}; h = crc32_8b(key); tw(1, {5'd0, h[10:0]}, {36'd0, 12'd0, 8'd0, 6'd0, 1'b1, 1'b1, key});
@@ -101,20 +109,20 @@ module tb_chain;
             len = 64 + (($random & 32'h7fffffff) % 1400); c = ($random & 32'h7fffffff) % 4;
             case (c)
                 0: begin mk(MA1, 100, 16'h0800, 32'h0A000001, len); outlen = len - 4 + 50; exp_hist[outlen] = exp_hist[outlen] + 1; nexp = nexp + 1; end                 // encap (tag stripped)
-                1: begin mk(48'hFFFFFFFFFFFF, 100, 16'h0806, 32'd0, len); exp_hist[len - 4 + 50] = exp_hist[len - 4 + 50] + 1; exp_hist[len + 4] = exp_hist[len + 4] + 1; nexp = nexp + 2; end   // flood + punt
+                1: begin mk(48'hFFFFFFFFFFFF, 100, 16'h0806, 32'd0, len); exp_hist[len - 4 + 50] = exp_hist[len - 4 + 50] + 2; exp_hist[len + 4] = exp_hist[len + 4] + 1; nexp = nexp + 3; end   // 2 flood copies + punt
                 2: begin mk(GW, 100, 16'h0800, 32'hC0A85205, len); exp_hist[len] = exp_hist[len] + 1; nexp = nexp + 1; end                                                 // route local (same length, tag kept)
                 3: begin mk(GW, 100, 16'h0800, SVI100, len); exp_hist[len + 4] = exp_hist[len + 4] + 1; nexp = nexp + 1; end                                             // punt
             endcase
             send;
-            repeat (len / 24 + 2) @(negedge clk_a);               // keep the (slower, doubled) transmit side below saturation
+            repeat (len / 16 + 4) @(negedge clk_a);               // keep the (slower, up to tripled) transmit side below saturation
         end
         repeat (400) @(negedge clk_b);
-        while (xv || hv || av || ev || fw.rf_w != fw.rf_r) @(negedge clk_b);
+        while (xv || hv || rv || av || ev || fw.rf_w != fw.rf_r) @(negedge clk_b);
         repeat (3000) @(negedge clk_b);
         for (k = 0; k < 2048; k = k + 1) if (exp_hist[k] != got_hist[k]) begin nerr = nerr + 1; if (nerr < 10) $display("len %0d: expected %0d got %0d", k, exp_hist[k], got_hist[k]); end
-        $display("expected %0d received %0d rx crc errors %0d errors %0d | fwd punt %0d flood %0d l2 %0d l3 %0d drop %0d under %0d | x fifo in %0d drop %0d out %0d | h fifo in %0d drop %0d out %0d | edit %0d drop %0d enc %0d | tx %0d",
-                 nexp, nrecv, rxb_ncrc, nerr, cn[0], cn[2], cn[3], cn[4], cn[5], cn[8] >> 16, x_in, x_drop, x_out, h_in, h_drop, h_out, e_f, e_drop, e_enc, txb_nf);
-        if (nerr == 0 && nrecv == nexp && rxb_ncrc == 0 && x_drop == 0 && h_drop == 0) $display("PASS"); else $display("FAIL");
+        $display("expected %0d received %0d rx crc errors %0d errors %0d | fwd punt %0d flood %0d l2 %0d l3 %0d drop %0d under %0d | x fifo in %0d drop %0d out %0d | h fifo in %0d drop %0d out %0d | repl copies %0d drops %0d | edit %0d drop %0d enc %0d | tx %0d",
+                 nexp, nrecv, rxb_ncrc, nerr, cn[0], cn[2], cn[3], cn[4], cn[5], cn[8] >> 16, x_in, x_drop, x_out, h_in, h_drop, h_out, r_cop, r_drop, e_f, e_drop, e_enc, txb_nf);
+        if (nerr == 0 && nrecv == nexp && rxb_ncrc == 0 && x_drop == 0 && h_drop == 0 && r_cop == 2 * cn[2] && r_drop == 0) $display("PASS"); else $display("FAIL");
         $finish;
     end
 endmodule

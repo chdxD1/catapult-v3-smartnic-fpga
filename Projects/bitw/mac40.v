@@ -174,13 +174,13 @@ module fw_fifo (
     input  wire         iv, isop, ieop, ierr,
     input  wire [5:0]   ilb,
     input  wire [255:0] id,
-    input  wire [185:0] idesc,                      // frame descriptor, sampled with the eop word
+    input  wire [198:0] idesc,                      // frame descriptor, sampled with the eop word
     output wire [31:0]  n_in, n_drop, n_level,
     input  wire         rclk, rclr,
     output wire         ov, osop, oeop, oerr,
     output wire [5:0]   olb,
     output wire [255:0] od,
-    output wire [185:0] odesc,                      // descriptor of the frame being read
+    output wire [198:0] odesc,                      // descriptor of the frame being read
     input  wire         ordy,                       // pop
     output wire [31:0]  n_out,
     output wire [31:0]  dbg
@@ -207,9 +207,9 @@ module fw_fifo (
              .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
     dfifo (.data({ierr, isop, ieop, ilb, id}), .wrreq(wr), .wrclk(wclk), .rdreq(ordy && ov), .rdclk(rclk), .q(rq), .rdempty(rempty), .wrfull(wfull),
            .wrusedw(wused), .aclr(1'b0), .eccstatus(), .rdfull(), .rdusedw(), .wrempty());
-    wire [185:0] tq;
+    wire [198:0] tq;
     wire         inframe_pop = ordy && ov && oeop;
-    dcfifo #(.lpm_width(186), .lpm_numwords(1024), .lpm_widthu(10), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
+    dcfifo #(.lpm_width(199), .lpm_numwords(1024), .lpm_widthu(10), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
              .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
     tfifo (.data(idesc), .wrreq(wr && ieop), .wrclk(wclk), .rdreq(inframe_pop), .rdclk(rclk), .q(tq), .rdempty(tempty), .wrfull(tfull),
            .aclr(1'b0), .eccstatus(), .rdfull(), .rdusedw(), .wrempty(), .wrusedw());

@@ -8,8 +8,8 @@ module tb_fwd;
     reg tw_we = 0; reg [3:0] tw_sel = 0; reg [15:0] tw_addr = 0; reg [127:0] tw_data = 0;
     reg iv = 0, isop = 0, ieop = 0, ierr = 0; reg [5:0] ilb = 0; reg [255:0] id = 0; reg cur_side = 1;
     wire iv_n = iv && cur_side, iv_q = iv && !cur_side;
-    wire ovn, osopn, oeopn, oerrn; wire [5:0] olbn; wire [255:0] odn; wire enxn, enhn; wire [185:0] dxn, dhn;
-    wire ovq, osopq, oeopq, oerrq; wire [5:0] olbq; wire [255:0] odq; wire enxq, enhq; wire [185:0] dxq, dhq;
+    wire ovn, osopn, oeopn, oerrn; wire [5:0] olbn; wire [255:0] odn; wire enxn, enhn; wire [198:0] dxn, dhn;
+    wire ovq, osopq, oeopq, oerrq; wire [5:0] olbq; wire [255:0] odq; wire enxq, enhq; wire [198:0] dxq, dhq;
     wire [31:0] cn [0:8]; wire [31:0] cq [0:8];
     reg [7:0] act_addr = 0; reg act_cap = 0, learn_pop = 0; wire [31:0] act_q; wire [63:0] learn_q;
     fwd #(.SIDE_N(1)) n (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
@@ -24,8 +24,8 @@ module tb_fwd;
         .n_punt(cq[0]), .n_inject(cq[1]), .n_flood(cq[2]), .n_l2(cq[3]), .n_l3(cq[4]), .n_drop(cq[5]), .n_dcp(cq[6]), .n_miss(cq[7]), .dbg(cq[8]));
     task tw; input [3:0] sel; input [15:0] addr; input [127:0] data; begin @(negedge clk); tw_we = 1; tw_sel = sel; tw_addr = addr; tw_data = data; @(negedge clk); tw_we = 0; end endtask
     // table helpers (same layouts as the host tool)
-    task set_vlan; input [11:0] vid; input l3; input punt; input floodv; input [7:0] fvtep; input [7:0] vrf; input [23:0] l2vni; input [31:0] svi;
-        tw(0, vid, {48'd0, svi, l2vni, vrf, fvtep, 4'd0, floodv, punt, l3, 1'b1}); endtask
+    task set_vlan; input [11:0] vid; input l3; input punt; input floodv; input [11:0] fstart; input [7:0] vrf; input [23:0] l2vni; input [31:0] svi;
+        tw(0, vid, {48'd0, svi, l2vni, vrf, fstart, floodv, punt, l3, 1'b1}); endtask
     task set_mac; input [11:0] bd; input [47:0] mac; input remote; input [7:0] vtep; input [11:0] vid; reg [63:0] key; reg [31:0] h;
         begin key = {mac, 4'd0, bd}; h = crc32_8b(key); tw(1, {5'd0, h[10:0]}, {36'd0, vid, vtep, 6'd0, remote, 1'b1, key}); end endtask
     task set_vni; input [23:0] vni; input l3; input [11:0] vid; input [7:0] vrf; reg [31:0] h;
@@ -72,14 +72,16 @@ module tb_fwd;
         for (i = 0; i < 6; i = i + 1) begin fb[flen+i] = idst[8*(5-i) +: 8]; fb[flen+6+i] = 8'h11; end
         fb[flen+12] = iet[15:8]; fb[flen+13] = iet[7:0]; flen = flen + 14;
     end endtask
-    // expectation queue: side, en_x, en_h, dx(172), dh(172) (len checked against flen)
-    reg [1+1+1+172+172+16-1:0] expq [0:255]; integer eqw = 0, eqr_n = 0, eqr_q = 0; integer nerr = 0, nchk = 0;
+    // expectation queue: fx(13) = {flood list start, replicate} of the x copy, side, en_x, en_h, dx(172), dh(172) (len checked against flen)
+    reg [13+1+1+1+172+172+16-1:0] expq [0:255]; integer eqw = 0, eqr_n = 0, eqr_q = 0; integer nerr = 0, nchk = 0;
+    reg [12:0] xfx = 13'd0;                                                                       // expected fx of the next frame
     function [171:0] D; input [3:0] act; input [11:0] vid; input [2:0] pcp; input [23:0] vni; input [47:0] dmac; input [31:0] rip; input [47:0] rmac; input dcp;
         D = {dcp, rmac, rip, dmac, vni, pcp, vid, act}; endfunction
     localparam [171:0] NONE = 172'd0;
+    localparam [171:0] FLOOD = {1'b0, 48'd0, 32'd0, 48'd0, 24'd10100, 3'd0, 12'd0, 4'd5};        // VTEP IP/MAC come from the flood list (fw_repl)
     task send; input side; input ex; input eh; input [171:0] dx; input [171:0] dh; integer pos, m; begin
         pad(flen < 64 ? 64 : flen);
-        expq[eqw] = {side, ex, eh, dx, dh, flen[15:0]}; eqw = eqw + 1;
+        expq[eqw] = {xfx, side, ex, eh, dx, dh, flen[15:0]}; eqw = eqw + 1; xfx = 13'd0;
         pos = 0; @(negedge clk); cur_side = side;
         while (pos < flen) begin
             iv = 1; isop = (pos == 0); ieop = (flen - pos <= 32); ilb = ieop ? flen - pos : 32;
@@ -89,7 +91,7 @@ module tb_fwd;
         iv = 0; repeat ($random & 3) @(negedge clk);
     end endtask
     integer ei;
-    task check; input side; input ex; input eh; input [185:0] dx; input [185:0] dh; input [13:0] len; reg [1+1+1+172+172+16-1:0] e; begin
+    task check; input side; input ex; input eh; input [198:0] dx; input [198:0] dh; input [13:0] len; reg [13+1+1+1+172+172+16-1:0] e; begin
         // find the next expectation for this side
         ei = side ? eqr_n : eqr_q;
         while (ei < eqw && expq[ei][362] != side) ei = ei + 1;
@@ -98,6 +100,7 @@ module tb_fwd;
             e = expq[ei]; nchk = nchk + 1;
             if (ex !== e[361] || eh !== e[360]) begin nerr = nerr + 1; $display("case %0d side %s: en_x %b/%b en_h %b/%b", ei, side ? "N" : "Q", ex, e[361], eh, e[360]); end
             if (ex && dx[171:0] !== e[359:188]) begin nerr = nerr + 1; $display("case %0d side %s: desc_x %h\n                    exp %h", ei, side ? "N" : "Q", dx[171:0], e[359:188]); end
+            if (ex && dx[198:186] !== e[375:363]) begin nerr = nerr + 1; $display("case %0d side %s: fx %h exp %h", ei, side ? "N" : "Q", dx[198:186], e[375:363]); end
             if (eh && dh[171:0] !== e[187:16]) begin nerr = nerr + 1; $display("case %0d side %s: desc_h %h\n                    exp %h", ei, side ? "N" : "Q", dh[171:0], e[187:16]); end
             if ((ex || eh) && dx[185:172] !== e[13:0]) begin nerr = nerr + 1; $display("case %0d: len %0d exp %0d", ei, dx[185:172], e[15:0]); end
             if (side) eqr_n = ei + 1; else eqr_q = ei + 1;
@@ -109,7 +112,7 @@ module tb_fwd;
     end
     initial begin
         repeat (3) @(negedge clk);
-        set_vlan(100, 1, 0, 1, 0, 1, 24'd10100, SVI100);
+        set_vlan(100, 1, 0, 1, 12'd16, 1, 24'd10100, SVI100);                                  // flood list at 16
         set_vlan(200, 1, 0, 1, 0, 1, 24'd10200, SVI200);
         set_vtep(0, VTIP, VTM);
         set_mac(100, MA1, 1, 0, 0); set_mac(100, MB1, 0, 0, 100);
@@ -124,8 +127,8 @@ module tb_fwd;
         // ---- N side (the Q instance sees the same frames but its expectations are queued separately: side bit) ----
         eth(MA1, MB1, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40);           send(1, 1, 0, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), NONE);   // 0 L2 remote
         eth(MB1, MA1, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40);           send(1, 0, 1, NONE, D(0, 0, 0, 0, 0, 0, 0, 0));                 // 1 L2 local reflect
-        eth(48'h000000000099, MB1, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 1, 0, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), NONE); // 2 unknown -> flood
-        eth(48'hFFFFFFFFFFFF, MB1, 100, 16'h0806); pad(64);                   send(1, 1, 1, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), D(3, 4000, 0, 0, 0, 0, 0, 0)); // 3 bcast
+        eth(48'h000000000099, MB1, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); xfx = {12'd16, 1'b1}; send(1, 1, 0, FLOOD, NONE);                 // 2 unknown -> flood (replicated)
+        eth(48'hFFFFFFFFFFFF, MB1, 100, 16'h0806); pad(64);                   xfx = {12'd16, 1'b1}; send(1, 1, 1, FLOOD, D(3, 4000, 0, 0, 0, 0, 0, 0)); // 3 bcast
         eth(GW, MB1, 100, 16'h0800); ip4(32'hC0A85205, 64, 6, 40);            send(1, 0, 1, NONE, D(7, 200, 0, 0, MC2, 0, 0, 0));             // 4 route local
         eth(GW, MB1, 100, 16'h0800); ip4(32'h0A050505, 64, 6, 40);            send(1, 1, 0, D(8, 0, 0, 24'd20001, MDD, VTIP, VTM, 0), NONE);  // 5 route L3VNI
         eth(GW, MB1, 100, 16'h0800); ip4(32'h0A010203, 64, 6, 40);            send(1, 0, 0, NONE, NONE);                                       // 6 route drop
@@ -139,6 +142,10 @@ module tb_fwd;
         eth(MA1, MB1, 300, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40);           send(1, 0, 0, NONE, NONE);                                       // 13 no VLAN
         eth(MA1, 48'h0000000000E5, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 1, 0, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), NONE); // 13a unknown source -> learn
         eth(MA1, 48'h0000000000E5, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 1, 0, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), NONE); // 13b same again -> filtered
+        set_vlan(200, 1, 0, 0, 12'd0, 1, 24'd10200, SVI200);                                                                                  // VLAN 200 without flood list
+        eth(48'h000000000099, MB1, 200, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 0, 0, NONE, NONE);                                  // 13j unknown, no flood -> dropped
+        eth(48'hFFFFFFFFFFFF, MB1, 200, 16'h0806); pad(64);                      send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));          // 13k bcast, no flood -> punt copy only
+        repeat (40) @(negedge clk); set_vlan(200, 1, 0, 1, 12'd0, 1, 24'd10200, SVI200);                                                    // after the lookups of 13j/13k
         // ---- IPv6 on the N side ----
         eth(GW, MB1, 100, 16'h86DD); ip6(128'h20010DB8_00820000_00000000_00000005, 64, 6, 40); send(1, 0, 1, NONE, D(7, 200, 0, 0, MC2, 0, 0, 0));  // 13c v6 route local (/64)
         eth(GW, MB1, 100, 16'h86DD); ip6(128'h20010DB8_00050000_00000000_00000005, 64, 6, 40); send(1, 1, 0, D(8, 0, 0, 24'd20001, MDD, VTIP, VTM, 0), NONE); // 13d v6 into the L3VNI (/48)
@@ -183,12 +190,14 @@ module tb_fwd;
             learn_pop = ~learn_pop; repeat (6) @(negedge clk);
             if (learn_q !== {1'b1, 3'd0, 12'd100, 48'h0000000000E5}) begin nerr = nerr + 1; $display("learn 2: %h", learn_q); end
             learn_pop = ~learn_pop; repeat (6) @(negedge clk);
+            if (learn_q !== {1'b1, 3'd0, 12'd200, MB1}) begin nerr = nerr + 1; $display("learn 3: %h", learn_q); end             // MB1 is unknown in VLAN 200 (13j/13k)
+            learn_pop = ~learn_pop; repeat (6) @(negedge clk);
             if (learn_q[63] !== 1'b0) begin nerr = nerr + 1; $display("learn FIFO not empty: %h", learn_q); end
             if (cn[8][15:8] !== 8'd0) begin nerr = nerr + 1; $display("learn drops %0d", cn[8][15:8]); end
         end
         $display("checked %0d errors %0d | N: punt %0d inject %0d flood %0d l2 %0d l3 %0d drop %0d dcp %0d miss %0d under %0d", nchk, nerr, cn[0], cn[1], cn[2], cn[3], cn[4], cn[5], cn[6], cn[7], cn[8] >> 16);
         $display("Q: punt %0d inject %0d flood %0d l2 %0d l3 %0d drop %0d dcp %0d miss %0d under %0d", cq[0], cq[1], cq[2], cq[3], cq[4], cq[5], cq[6], cq[7], cq[8] >> 16);
-        if (nerr == 0 && nchk == 39) $display("PASS"); else $display("FAIL");
+        if (nerr == 0 && nchk == 41) $display("PASS"); else $display("FAIL");
         $finish;
     end
 endmodule

@@ -80,6 +80,9 @@ setup() {
     ns gw ip link add link ctl name ctl.$vid type vlan id $vid; ns gw ip link set ctl.$vid master br$vid up
     ns gw ip link add vxlan$vid type vxlan id 10$vid local 192.168.90.1 dstport 4789 nolearning
     ns gw ip link set vxlan$vid mtu 1500 master br$vid up; ns gw bridge link set dev vxlan$vid learning off
+    # the card replicates workload BUM to the flood list itself (evpnd mirrors the type-3 entries of vxlan$vid) and punts one
+    # copy: isolated ports keep the kernel from flooding that copy back into vxlan$vid (SVI-originated BUM still reaches both)
+    ns gw bridge link set dev ctl.$vid isolated on; ns gw bridge link set dev vxlan$vid isolated on
   done
   # the L3VNI's SVI needs a MAC of its own (the RMAC in type-2/type-5 routes); FRR drops routes whose RMAC is one of its SVI MACs
   ns gw ip link add br20001 type bridge; ns gw ip link set br20001 address $RTMAC master vrf1 up
@@ -212,7 +215,7 @@ pings() {
   p wl  192.168.81.1  "workload -> anycast gateway SVI (punt + inject)"
   p wl2 192.168.82.1  "workload 2 -> anycast gateway SVI"
   p gw  192.168.90.2  "gateway underlay -> far (inject to fabric, raw punt back)"
-  p wl  192.168.81.2  "L2VNI 10100: workload -> host behind far (type-2 MAC -> remote MAC entry, act 5)"
+  p wl  192.168.81.2  "L2VNI 10100: workload -> host behind far (ARP replicated by the card to the flood list, type-2 MAC -> act 5)"
   p fh  192.168.81.10 "L2VNI 10100: host behind far -> workload (decap, act 6)"
   p wl  192.168.82.20 "routing between local VLANs on the card (neighbour-derived /32 routes, act 7)"
   p wl2 192.168.81.10 "routing between local VLANs, other direction"

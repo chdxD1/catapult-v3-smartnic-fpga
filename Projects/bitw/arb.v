@@ -1,9 +1,9 @@
 // Two frame-word sources with descriptors onto one stream; strict priority to source 1 between frames.
 module fw_arb (
     input  wire         clk,
-    input  wire         v0, sop0, eop0, err0, input wire [5:0] lb0, input wire [255:0] d0, input wire [185:0] desc0, output wire rdy0,
-    input  wire         v1, sop1, eop1, err1, input wire [5:0] lb1, input wire [255:0] d1, input wire [185:0] desc1, output wire rdy1,
-    output wire         ov, osop, oeop, oerr, output wire [5:0] olb, output wire [255:0] od, output wire [185:0] odesc, input wire ordy
+    input  wire         v0, sop0, eop0, err0, input wire [5:0] lb0, input wire [255:0] d0, input wire [198:0] desc0, output wire rdy0,
+    input  wire         v1, sop1, eop1, err1, input wire [5:0] lb1, input wire [255:0] d1, input wire [198:0] desc1, output wire rdy1,
+    output wire         ov, osop, oeop, oerr, output wire [5:0] olb, output wire [255:0] od, output wire [198:0] odesc, input wire ordy
 );
     reg sel = 1'b0, busy = 1'b0;
     wire pick1 = busy ? sel : v1;              // between frames: source 1 if it has something
