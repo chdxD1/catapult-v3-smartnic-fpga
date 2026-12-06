@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("qsfp40am", os.path.join(HERE, "qsfp40am.py"))
 q = importlib.util.module_from_spec(spec); spec.loader.exec_module(q)
 t = q.t
-SYSID = 0xCA7A0010
+SYSID = int(os.environ.get("BITW_SYSID", "0xCA7A0010"), 0)        # BITW_SYSID=0xCA7A000E to drive an older bitstream (tables may differ)
 SIDE = {"n": 0x400, "q": 0x700}
 CAP = {"n": 0x10000, "q": 0x20000}
 RATE = {"n": 201.416, "q": 161.133}

@@ -270,7 +270,10 @@ def main():
     if b.rd(0x40) != bitw.SYSID: sys.exit(f"sysid 0x{b.rd(0x40):08x}: not the bitw bitstream")
     tb = bitw.Tables(b)
     if not a.noclear and not a.dry: tb.clear(); log("tables cleared")
-    ipr = IPRoute(); ipr.bind()
+    # events: a plain non-blocking rtnetlink socket subscribed to link/neigh/addr/route groups is only the trigger (its
+    # content is never parsed); pyroute2's bound socket blocked for minutes in get() after select() had reported it readable
+    ev = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0); ev.bind((0, 0x1 | 0x4 | 0x10 | 0x40 | 0x100 | 0x400)); ev.setblocking(False)
+    ipr = IPRoute()                                           # dumps only
     mir = Mirror(tb, a.dry, a.verbose); first = True; next_learn = next_refresh = time.time() + 1.0
     while True:
         k = Kernel(ipr, a.myip, a.ctlvid, a.verbose)
@@ -291,10 +294,12 @@ def main():
             now = time.time(); waits = [deadline] + ([quiet_at] if quiet_at is not None else [])
             if a.lpoll and not a.dry: waits.append(next_learn)
             if a.refresh and not a.dry: waits.append(next_refresh)
-            r, _, _ = select.select([ipr.fileno()], [], [], max(0.0, min(waits) - now))
+            r, _, _ = select.select([ev], [], [], max(0.0, min(waits) - now))
             if r:
-                try: ipr.get()
-                except Exception: pass
+                while True:
+                    try: ev.recv(65536)
+                    except (BlockingIOError, InterruptedError): break
+                    except OSError: break                     # ENOBUFS after a burst: the resync below covers it
                 quiet_at = time.time() + 0.2; continue
             now = time.time()
             if a.lpoll and not a.dry and now >= next_learn:
@@ -303,7 +308,7 @@ def main():
                     bd = next((d for d in k.l2.values() if d["vid"] == vid), None)
                     if bd: log(f"  learn {vid}/{mac} -> fdb on {k.name[bd['port']]}"); sh("bridge", "fdb", "replace", mac, "dev", k.name[bd["port"]], "master", "dynamic")
             if a.refresh and not a.dry and now >= next_refresh:
-                next_refresh = now + a.refresh
+                next_refresh = now + a.refresh; t0 = now
                 macs, rts = tb.activity()
                 for key in macs:
                     vid, mac = key.split("/"); bd = next((d for d in k.l2.values() if d["vid"] == int(vid)), None)
@@ -312,7 +317,7 @@ def main():
                     nh = tb.st["nh"].get(str((tb.st["route6"] if ":" in key else tb.st["route"])[key]["nh"]), {})
                     bd = next((b for b, d in k.l2.items() if d["vid"] == nh.get("vid")), None)
                     if nh.get("type") == "local" and bd: sh("ip", "neigh", "replace", key.split("/")[1], "lladdr", nh["dmac"], "dev", k.name[bd], "nud", "reachable")
-                if a.verbose and (macs or rts): log(f"  active: {len(macs)} MAC(s), {len(rts)} neighbour(s) refreshed")
+                if a.verbose: log(f"  active: {len(macs)} MAC(s), {len(rts)} neighbour(s) refreshed ({time.time() - t0:.2f} s)")
             if (quiet_at is not None and now >= quiet_at) or now >= deadline: break
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # VXLAN EVPN with a real control plane: FRR (BGP EVPN) in the gateway namespace, tools/evpnd.py mirroring the kernel
 # state into the card. Topology on this host (PC with the card):
-#   NIC side (ConnectX-4 Lx PF $NIC: workload VLANs + control VLAN 4000):
+#   NIC side (ConnectX-4 Lx PF $NIC: workload VLANs + control VLAN 4000; after tools/sriov.sh setup the control VLAN is
+#   steered to the SR-IOV VF $VFNAME with the tag popped, and that VF becomes ctl inside ns gw instead of a PF sub-device):
 #     ns gw   leaf control plane behind the control VLAN: ctl (VLAN 4000, MAC = anycast gateway MAC) 192.168.90.1 = VTEP;
 #             per L2VNI a VLAN-unaware bridge brV = {ctl.V, vxlanV} in vrf1 with the anycast gateway SVI IP;
 #             br20001 = {vxlan20001} in vrf1 = L3VNI (own MAC = router MAC). FRR 'gw' (AS 65001): EVPN to far, IPv4 to the workload wl.
@@ -15,7 +16,7 @@
 # Usage: tools/evpn_frr.sh setup|ping|iperf|status|bgp|log|clean|all
 set -euo pipefail
 cd "$(dirname "$0")"
-NIC=${NIC:-enp1s0np0}; FAR=far; HERE=$(pwd)
+NIC=${NIC:-enp1s0np0}; FAR=far; HERE=$(pwd); VFNAME=${VFNAME:-ctlvf}
 detect_cx3() { local d n drv; for d in /sys/class/net/*; do n=${d##*/}; case $n in *d1) continue;; esac; drv=$(readlink -f "$d/device/driver" 2>/dev/null || true); [ "${drv##*/}" = mlx4_core ] && { echo "$n"; return 0; }; done; return 0; }
 CX3=${CX3:-$(detect_cx3)}
 [ -n "$CX3" ] || CX3=$(sudo ip netns exec $FAR sh -c 'for d in /sys/class/net/*; do n=${d##*/}; case $n in *d1) continue;; esac; drv=$(readlink -f "$d/device/driver" 2>/dev/null || true); [ "${drv##*/}" = mlx4_core ] && { echo "$n"; break; }; done' 2>/dev/null || true)
@@ -23,10 +24,16 @@ CX3=${CX3:-$(detect_cx3)}
 B=./bitw.py
 GWMAC=02:ca:7a:00:00:10; RTMAC=02:ca:7a:00:00:11; WL1MAC=02:00:00:00:01:10; WL2MAC=02:00:00:00:02:20; FHMAC=02:00:00:00:0f:02
 ns() { sudo ip netns exec "$@"; }
+# namespace teardown is asynchronous: a VLAN id can still be taken by a device in a dying namespace for a moment
+mkvlan() { local i; for i in $(seq 20); do sudo ip link add link "$1" name "$2" type vlan id "$3" 2>/dev/null && return 0; sleep 0.3; done; sudo ip link add link "$1" name "$2" type vlan id "$3"; }
 clean() {
   sudo systemctl stop evpnd 2>/dev/null || true
   for n in gw far wl; do sudo systemctl stop frr@$n 2>/dev/null || true; frr_stop $n; done
-  for n in wl wl2 gw fh; do sudo ip netns del $n 2>/dev/null || true; done
+  # give the control VF back (its VLAN sub-devices would follow it into the root namespace: delete them first)
+  if ip netns list | grep -q "^gw"; then for d in $(ns gw ls /sys/class/net | grep "^ctl\." || true); do ns gw ip link del $d; done; ns gw ip link set ctl netns 1 name $VFNAME 2>/dev/null || true; fi
+  for d in $(ip -o link show type vlan 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1 | grep "^ctl\." || true); do sudo ip link del $d; done
+  sudo pkill -x iperf3 2>/dev/null || true                      # a left-over server keeps its (deleted) namespace and its VLAN device alive
+  for n in wl wl2 gw fh; do ip netns list | grep -q "^$n" && { sudo ip netns pids $n | xargs -r sudo kill 2>/dev/null; sudo ip netns del $n 2>/dev/null; } || true; done
   for v in v100 v200 ctl; do sudo ip link del $v 2>/dev/null || true; done
   if ip netns list | grep -q "^$FAR"; then
     for v in vx100 vx20001 fh0 brf100 brf20001 lo5 vrfF f100 f200; do ns $FAR ip link del $v 2>/dev/null || true; done
@@ -71,8 +78,11 @@ setup() {
   ns $FAR sysctl -qw net.ipv6.conf.all.forwarding=1 net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv4.tcp_l3mdev_accept=1 net.ipv4.udp_l3mdev_accept=1
   # ---- gw: the leaf's control plane behind the control VLAN
   sudo ip netns add gw
-  sudo ip link add link $NIC name ctl type vlan id 4000; sudo ip link set ctl netns gw
-  ns gw ip link set lo up; ns gw ip link set ctl address $GWMAC mtu 1554 up; ns gw ip addr add 192.168.90.1/24 dev ctl
+  if [ -e /sys/class/net/$VFNAME ]; then                     # control VF (tools/sriov.sh): the VF itself is ctl (tag popped by the e-switch rules)
+    sudo ip link set $NIC vf 0 mac $GWMAC 2>/dev/null || true; sudo ip link set $VFNAME netns gw; ns gw ip link set $VFNAME name ctl
+    CTLMTU=1504; echo "control plane on VF $VFNAME"
+  else mkvlan $NIC ctl 4000; sudo ip link set ctl netns gw; CTLMTU=1554; fi
+  ns gw ip link set lo up; ns gw ip link set ctl address $GWMAC mtu $CTLMTU up; ns gw ip addr add 192.168.90.1/24 dev ctl
   ns gw ip link add vrf1 type vrf table 1001; ns gw ip link set vrf1 up
   for v in 100:81 200:82; do vid=${v%:*}; net=${v#*:}
     ns gw ip link add br$vid type bridge; ns gw ip link set br$vid address $GWMAC mtu 1500 master vrf1 up   # default ageing (300 s): the card's activity bitmaps refresh entries in use
@@ -91,7 +101,7 @@ setup() {
   # ---- workloads
   for w in wl:100:81:10:$WL1MAC wl2:200:82:20:$WL2MAC; do
     IFS=: read -r n vid net host mac <<<"$w"
-    sudo ip netns add $n; sudo ip link add link $NIC name v$vid type vlan id $vid; sudo ip link set v$vid netns $n
+    sudo ip netns add $n; mkvlan $NIC v$vid $vid; sudo ip link set v$vid netns $n
     ns $n ip link set lo up; ns $n ip link set v$vid address $mac mtu 1500 up; ns $n ip addr add 192.168.$net.$host/24 dev v$vid; ns $n ip route add default via 192.168.$net.1
     ns $n ip addr add 2001:db8:$net::$host/64 dev v$vid; ns $n ip -6 route add default via 2001:db8:$net::1
   done
@@ -207,7 +217,7 @@ CFG
   sudo $B --side n --clear >/dev/null; sudo $B --side q --clear >/dev/null
   sudo rm -f /tmp/evpnd.log
   sudo systemd-run --unit evpnd --collect -p StandardOutput=append:/tmp/evpnd.log -p StandardError=append:/tmp/evpnd.log \
-    ip netns exec gw $HERE/evpnd.py -v >/dev/null
+    ip netns exec gw $HERE/evpnd.py -v --ctl-vid 4000 >/dev/null                 # explicit: on the control VF ctl is not a VLAN sub-device
   sleep 2; cat /tmp/evpnd.log
 }
 p() { local n=$1 dst=$2 what=$3; if ns $n ping -c 4 -i 0.2 -W 1 $dst >/dev/null 2>&1; then echo "OK    $what ($n -> $dst)"; else echo "FAIL  $what ($n -> $dst)"; fi; }
