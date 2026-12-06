@@ -53,6 +53,8 @@ module frame_edit (
     reg          active = 1'b0;
     reg  [15:0]  out_pos = 16'd0;                    // byte offset in the output stream of the next output word
     reg  [15:0]  in_base = 16'd0;                    // lowest absolute input word still needed
+    reg  [15:0]  in_lim = 16'd4;                     // = in_base + 4: the ring holds words in_base .. in_lim-1
+    reg          in_lt = 1'b1;                       // registered: in_cnt < in_lim
     reg  [7:0]   alen = 8'd0;                        // bytes in A
     reg  [7:0]   kskip = 8'd0;                       // input bytes skipped
     reg  [1023:0] A = 1024'd0;
@@ -69,7 +71,7 @@ module frame_edit (
     wire signed [17:0] w_lo = b_lo >>> 5;
     wire               need_in = (b_lo + 18'sd31 >= 0);
     wire               have_in = !need_in || in_done || ($signed({2'b0, in_cnt}) > w_hi);
-    wire   want_more = active && !in_done && ((act == 4'd1) || ((in_cnt < in_base + 16'd4) && (a_ready || in_cnt < 16'd4)));
+    wire   want_more = active && !in_done && ((act == 4'd1) || (in_lt && (a_ready || in_cnt < 16'd4)));
     assign irdy = !active ? 1'b1 : want_more;
     function [31:0] mask_at; input [15:0] pos; input [7:0] al; integer j; begin for (j = 0; j < 32; j = j + 1) mask_at[j] = (pos + j < {8'd0, al}); end endfunction
     // ---------------- window selection ----------------
@@ -145,7 +147,12 @@ module frame_edit (
     wire emit = active && a_ready && have_in && (!is_last || in_done) && (act != 4'd1);
     wire fire = emit && (!ov || ordy);
     wire start = iv && irdy && !active;             // a new frame's first word is being accepted this cycle
+    // next values of in_cnt and in_lim, so that the compare feeding irdy is registered (irdy -> FIFO read pointer is a short path)
+    wire        base_adv = fire && (w_lo > 0) && (w_lo[15:0] > in_base);
+    wire [15:0] in_cnt_n = start ? 16'd1 : (iv && irdy && active) ? in_cnt + 16'd1 : in_cnt;
+    wire [15:0] in_lim_n = start ? 16'd4 : base_adv ? w_lo[15:0] + 16'd4 : in_lim;
     always @(posedge clk) begin
+        in_lim <= in_lim_n; in_lt <= (in_cnt_n < in_lim_n);
         sync_clr <= {sync_clr[1:0], clr};
         if (ov && ordy) ov <= 1'b0;
         if (iv && irdy) begin
@@ -184,7 +191,7 @@ module frame_edit (
             ov <= 1'b1; osop <= (out_pos == 16'd0); oeop <= is_last; olb <= is_last ? last_lb : 6'd32; od <= outw; oerr <= in_err;
             out_pos <= out_pos + 16'd32; b_lo <= b_lo_n; w_hi <= (b_lo_n + 18'sd31) >>> 5;
             is_last <= (out_pos + 16'd64 >= out_len); amask <= mask_at(out_pos + 16'd32, alen);
-            if (w_lo > 0 && w_lo[15:0] > in_base) in_base <= w_lo[15:0];
+            if (base_adv) in_base <= w_lo[15:0];
             if (is_last) begin
                 active <= 1'b0; cf <= cf + 32'd1;
                 if (act == 4'd5 || act == 4'd8) ce <= ce + 32'd1;

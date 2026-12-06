@@ -89,6 +89,10 @@ module bitw (
     wire [255:0] hod;
     wire [185:0] hodesc;
     wire [31:0]  gwmac_lo, gwmac_hi, ctl_reg;        // gateway MAC, control {[17] forwarding enable, [16] punt enable, [14:12] pcp, [11:0] vid}
+    wire [31:0]  act_addr, act_ctl, act_q;           // activity bitmaps: word address, {[1] learn pop toggle, [0] capture toggle}, captured word
+    wire [63:0]  learn_q;                            // learn FIFO head {valid, 3'b0, vid, mac}
+    wire [31:0]  fw_actq [0:1]; wire [63:0] fw_learn [0:1];   // per side; only the NIC side has them
+    assign act_q = fw_actq[0]; assign learn_q = fw_learn[0];
     wire [31:0]  my_ip, tw_addr, tw_d0, tw_d1, tw_d2, tw_d3, tw_go;
     wire [47:0]  gw_mac = {gwmac_hi[15:0], gwmac_lo};
     reg  [1:0]   sync_xrst [0:1];
@@ -208,6 +212,7 @@ module bitw (
                  .ctl_vid(ctl_reg[11:0]), .ctl_pcp(ctl_reg[14:12]), .tw_we(twe), .tw_sel(tws), .tw_addr(twa), .tw_data(twd),
                  .iv(fv[s]), .isop(fsop[s]), .ieop(feop[s]), .ierr(ferr[s]), .ilb(flb[s]), .id(fd[s]),
                  .ov(cv), .osop(csop), .oeop(ceop), .oerr(cerr), .olb(clb), .od(cd), .en_x(en_x), .en_h(en_h), .desc_x(desc_x), .desc_h(desc_h),
+                 .act_addr(act_addr[7:0]), .act_cap(act_ctl[0]), .learn_pop(act_ctl[1]), .act_q(fw_actq[s]), .learn_q(fw_learn[s]),
                  .n_punt(cl_punt[s]), .n_inject(cl_inject[s]), .n_flood(cl_flood[s]), .n_l2(fw_l2[s]), .n_l3(fw_l3[s]), .n_drop(fw_drop[s]), .n_dcp(fw_dcp[s]), .n_miss(fw_miss[s]), .dbg(fw_dbg[s]));
         if (s == 0) begin : hp
             fw_fifo fh (.wclk(rxclk[0][0]), .wclr(lctl[0][17]), .iv(cv && en_h), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(desc_h),
@@ -260,6 +265,7 @@ module bitw (
         .gwmaclo_export (gwmac_lo), .gwmachi_export (gwmac_hi), .ctl_export (ctl_reg),
         .hin_export (h_in), .hdrop_export (h_drop), .hlvl_export (h_lvl), .hout_export (h_out),
         .myip_export (my_ip), .twaddr_export (tw_addr), .twd0_export (tw_d0), .twd1_export (tw_d1), .twd2_export (tw_d2), .twd3_export (tw_d3), .twgo_export (tw_go),
+        .actaddr_export (act_addr), .actctl_export (act_ctl), .actq_export (act_q), .learnhi_export (learn_q[63:32]), .learnlo_export (learn_q[31:0]),
         .i2c1_sda_in (sda_ch1), .i2c1_scl_in (scl_ch1), .i2c1_sda_oe (sda1_oe), .i2c1_scl_oe (scl1_oe),
         .i2c_sda_in (sda_ch2), .i2c_scl_in (scl_ch2), .i2c_sda_oe (sda2_oe), .i2c_scl_oe (scl2_oe),
         .tsd_ctl_corectl (1'b1), .tsd_rst_reset (1'b0), .tsd_eoc_eoc (tsd_eoc), .tsd_temp_tempout (tsd_tempout),

@@ -16,6 +16,11 @@
 //               act 9 = decap + control tag + VLAN tag); otherwise deliver to the VLAN (x act 6; a remote MAC hit is dropped)
 //             L3VNI: route in the VNI's VRF: local -> x act 7; else punt act 9 with the VRF's... (no VLAN: act 3 raw punt)
 //             anything else from the fabric (ARP, IPv6, BGP, ICMP, LLDP, ...) -> punt raw (x act 3)
+// Activity / learning (NIC side): the source MAC of every workload frame is looked up too (own copy of the MAC table);
+// a hit on a local entry sets the entry's activity bit, a miss (or a hit on a remote entry = MAC move) queues
+// {vid, mac} in the learn FIFO for the host. The source IP is looked up in a copy of the /32 route table of the VLAN's
+// VRF: a hit sets that slot's activity bit (= the neighbour is alive). The host reads the bitmaps word by word with
+// clear-on-capture (act_addr, act_cap toggle -> act_q) and pops the learn FIFO (learn_q, learn_pop toggle).
 module fwd #(parameter SIDE_N = 1, DLY = 28) (
     input  wire         clk, clr,
     input  wire         fwd_en, punt_en,
@@ -38,6 +43,11 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     output wire [255:0] od,
     output wire         en_x, en_h,
     output wire [185:0] desc_x, desc_h,
+    // activity bitmaps and learn FIFO (NIC side; toggles come from the host clock domain)
+    input  wire [7:0]   act_addr,                   // 32-bit word: 0..127 MAC slots {way, index}, 128..143 /32 route slots
+    input  wire         act_cap, learn_pop,
+    output reg  [31:0]  act_q = 32'd0,
+    output wire [63:0]  learn_q,                    // {valid, 3'b0, vid[11:0], mac[47:0]}
     output wire [31:0]  n_punt, n_inject, n_flood, n_l2, n_l3, n_drop, n_dcp, n_miss, dbg
 );
     `include "hash32.v"
@@ -76,9 +86,11 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     wire [7:0]  i_ttl  = Fx[8*72 +: 8];
     wire [31:0] i_dip  = {Fx[8*80 +: 8], Fx[8*81 +: 8], Fx[8*82 +: 8], Fx[8*83 +: 8]};
     wire        is_ctl = tag0 && (vid0 == ctl_vid);
+    wire [47:0] smac  = {Fx[8*6 +: 8], Fx[8*7 +: 8], Fx[8*8 +: 8], Fx[8*9 +: 8], Fx[8*10 +: 8], Fx[8*11 +: 8]};
+    wire [31:0] sip   = {Fx[8*(l3+12) +: 8], Fx[8*(l3+13) +: 8], Fx[8*(l3+14) +: 8], Fx[8*(l3+15) +: 8]};
     // context carried to the decision stage
-    localparam CW = 1+1+12+3+1+1+8+32+1+1+1+24+48+1+1+8+32+48;
-    wire [CW-1:0] ctx_in = {bcast, tag0, vid0, pcp0, is_ip4, is_arp, ttl, dip, inner_tag, is_ctl, is_vx, vni, i_dmac, i_bcast, i_is_ip4, i_ttl, i_dip, dmac};
+    localparam CW = 1+1+12+3+1+1+8+32+1+1+1+24+48+1+1+8+32+48+48+32;
+    wire [CW-1:0] ctx_in = {bcast, tag0, vid0, pcp0, is_ip4, is_arp, ttl, dip, inner_tag, is_ctl, is_vx, vni, i_dmac, i_bcast, i_is_ip4, i_ttl, i_dip, dmac, smac, sip};
     // ---------------- table RAMs ----------------
     wire we_vlan = tw_we && tw_sel == 4'd0, we_mac0 = tw_we && tw_sel == 4'd1, we_mac1 = tw_we && tw_sel == 4'd2;
     wire we_vni0 = tw_we && tw_sel == 4'd3, we_vni1 = tw_we && tw_sel == 4'd4, we_vtep = tw_we && tw_sel == 4'd5;
@@ -114,7 +126,9 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     `define C_IIP4(c)   c[CW-136]
     `define C_ITTL(c)   c[CW-144 +: 8]
     `define C_IDIP(c)   c[CW-176 +: 32]
-    `define C_DMAC(c)   c[47:0]
+    `define C_DMAC(c)   c[127:80]
+    `define C_SMAC(c)   c[79:32]
+    `define C_SIP(c)    c[31:0]
     // --- VNI (fabric side only; 2 ways x 512 x 48: [23:0] vni, [24] valid, [25] l3, [39:28] vid, [47:40] vrf) ---
     wire [31:0] h_vni = crc32_4b({8'd0, `C_VNI(pc[0])});
     reg  [8:0]  a_vni0 = 0, a_vni1 = 0;
@@ -177,6 +191,37 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     always @(posedge clk) begin
         mac_hit_p[10] <= mac_hit; mac_rem_p[10] <= mac_rem; mac_vtep_p[10] <= mac_vtep; mac_vid_p[10] <= mac_vid;
         for (k = 11; k <= NP; k = k + 1) begin mac_hit_p[k] <= mac_hit_p[k-1]; mac_rem_p[k] <= mac_rem_p[k-1]; mac_vtep_p[k] <= mac_vtep_p[k-1]; mac_vid_p[k] <= mac_vid_p[k-1]; end
+    end
+    // --- source MAC (NIC side): own copies of both MAC ways, hit -> slot {way, index} at P9 ---
+    reg         s_hit = 0, s_rem = 0; reg [11:0] s_slot = 0;
+    reg         i_hit = 0; reg [8:0] i_slot = 0;
+    generate if (SIDE_N) begin : src
+        wire [63:0] ksmac64 = {`C_SMAC(pc[6]), 4'd0, bd5};
+        wire [31:0] h_smac = crc32_8b(ksmac64);
+        reg  [10:0] a_s0 = 0, a_s1 = 0, a_s0q = 0, a_s1q = 0;
+        reg  [63:0] ks7 = 0, ks8 = 0;
+        wire [91:0] q_s0, q_s1;
+        always @(posedge clk) begin a_s0 <= h_smac[10:0]; a_s1 <= h_smac[26:16]; a_s0q <= a_s0; a_s1q <= a_s1; ks7 <= ksmac64; ks8 <= ks7; end
+        sdp_ram #(92, 11) r_s0 (.clk(clk), .we(we_mac0), .waddr(tw_addr[10:0]), .wdata(tw_data[91:0]), .raddr(a_s0), .q(q_s0));
+        sdp_ram #(92, 11) r_s1 (.clk(clk), .we(we_mac1), .waddr(tw_addr[10:0]), .wdata(tw_data[91:0]), .raddr(a_s1), .q(q_s1));
+        wire hit_s0 = q_s0[64] && (q_s0[63:0] == ks8);
+        wire hit_s1 = q_s1[64] && (q_s1[63:0] == ks8);
+        always @(posedge clk) begin
+            s_hit <= hit_s0 || hit_s1; s_rem <= hit_s0 ? q_s0[65] : q_s1[65]; s_slot <= hit_s0 ? {1'b0, a_s0q} : {1'b1, a_s1q};
+        end
+        // source IP in the /32 table of the VLAN's VRF
+        wire [31:0] h_sip = crc32_8b({16'd0, 8'd32, vrf5, `C_SIP(pc[6])});
+        reg  [8:0]  a_i = 0, a_iq = 0; reg [7:0] vrf_i = 0, vrf_iq = 0; reg [31:0] sip7 = 0, sip8 = 0;
+        wire [63:0] q_i;
+        always @(posedge clk) begin a_i <= h_sip[8:0]; a_iq <= a_i; vrf_i <= vrf5; vrf_iq <= vrf_i; sip7 <= `C_SIP(pc[6]); sip8 <= sip7; end
+        sdp_ram #(64, 9) r_i (.clk(clk), .we(we_rt && tw_addr[13:9] == 5'd24), .waddr(tw_addr[8:0]), .wdata(tw_data[63:0]), .raddr(a_i), .q(q_i));
+        always @(posedge clk) begin i_hit <= q_i[48] && (q_i[47:40] == 8'd32) && (q_i[39:32] == vrf_iq) && (q_i[31:0] == sip8); i_slot <= a_iq; end
+    end endgenerate
+    reg s_hit_p [10:NP]; reg s_rem_p [10:NP]; reg [11:0] s_slot_p [10:NP]; reg i_hit_p [10:NP]; reg [8:0] i_slot_p [10:NP];
+    initial for (k = 10; k <= NP; k = k + 1) begin s_hit_p[k] = 0; s_rem_p[k] = 0; s_slot_p[k] = 0; i_hit_p[k] = 0; i_slot_p[k] = 0; end
+    always @(posedge clk) begin
+        s_hit_p[10] <= s_hit; s_rem_p[10] <= s_rem; s_slot_p[10] <= s_slot; i_hit_p[10] <= i_hit; i_slot_p[10] <= i_slot;
+        for (k = 11; k <= NP; k = k + 1) begin s_hit_p[k] <= s_hit_p[k-1]; s_rem_p[k] <= s_rem_p[k-1]; s_slot_p[k] <= s_slot_p[k-1]; i_hit_p[k] <= i_hit_p[k-1]; i_slot_p[k] <= i_slot_p[k-1]; end
     end
     // --- routes: one hash table per prefix length 8..32 (512 x 64: [31:0] prefix [39:32] vrf [47:40] len [48] valid [63:52] nh) ---
     wire [24:0]  rt_hit;
@@ -332,8 +377,38 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
         if (ov && osop && rf_w == rf_r) rf_under <= rf_under + 16'd1;
         if (sync_clr[1] ^ sync_clr[2]) begin c_punt <= 0; c_inject <= 0; c_flood <= 0; c_l2 <= 0; c_l3 <= 0; c_drop <= 0; c_dcp <= 0; c_miss <= 0; end
     end
+    // ---------------- activity bitmaps and learn FIFO (NIC side) ----------------
+    reg  [4095:0] act_mac = 0;
+    reg  [511:0]  act_ip = 0;
+    reg  [59:0]   lq [0:15];                      // {vid, mac}
+    reg  [4:0]    lw = 0, lr = 0;
+    reg  [59:0]   recent0 = 0, recent1 = 0, recent2 = 0, recent3 = 0;
+    reg  [7:0]    c_ldrop = 0;
+    reg  [2:0]    sync_cap = 0, sync_pop = 0;
+    initial for (k = 0; k < 16; k = k + 1) lq[k] = 0;
+    wire [47:0]   c_smac = `C_SMAC(c);
+    wire          src_ok = SIDE_N[0] && pv[16] && fwd_en && e_valid && !`C_CTL(c) && !c_smac[40] && (c_smac != gw_mac);
+    wire [59:0]   lkey = {`C_VID0(c), c_smac};
+    wire          learn = src_ok && (!s_hit_p[16] || s_rem_p[16]) && (lkey != recent0) && (lkey != recent1) && (lkey != recent2) && (lkey != recent3);
+    wire [31:0]   act_word = act_addr[7] ? act_ip[32 * act_addr[3:0] +: 32] : act_mac[32 * act_addr[6:0] +: 32];
+    always @(posedge clk) begin
+        sync_cap <= {sync_cap[1:0], act_cap}; sync_pop <= {sync_pop[1:0], learn_pop};
+        if (sync_cap[1] ^ sync_cap[2]) begin                      // capture + clear one word (a set in the same cycle wins)
+            act_q <= act_word;
+            if (act_addr[7]) act_ip[32 * act_addr[3:0] +: 32] <= 32'd0; else act_mac[32 * act_addr[6:0] +: 32] <= 32'd0;
+        end
+        if (src_ok && s_hit_p[16] && !s_rem_p[16]) act_mac[s_slot_p[16]] <= 1'b1;
+        if (src_ok && i_hit_p[16] && `C_IP4(c)) act_ip[i_slot_p[16]] <= 1'b1;
+        if (learn) begin
+            if (lw - lr != 5'd16) begin lq[lw[3:0]] <= lkey; lw <= lw + 5'd1; end else c_ldrop <= c_ldrop + 8'd1;
+            recent0 <= lkey; recent1 <= recent0; recent2 <= recent1; recent3 <= recent2;
+        end
+        if ((sync_pop[1] ^ sync_pop[2]) && lw != lr) lr <= lr + 5'd1;
+        if (sync_clr[1] ^ sync_clr[2]) begin lw <= 0; lr <= 0; c_ldrop <= 0; recent0 <= 0; recent1 <= 0; recent2 <= 0; recent3 <= 0; end
+    end
+    assign learn_q = {lw != lr, 3'd0, lq[lr[3:0]]};
     assign en_x = rf_head[345]; assign en_h = rf_head[344];
     assign desc_x = {len, rf_head[343:172]}; assign desc_h = {len, rf_head[171:0]};
-    assign dbg = {rf_under, 8'd0, rf_w, rf_r};
+    assign dbg = {rf_under, c_ldrop, rf_w, rf_r};
     assign n_punt = c_punt; assign n_inject = c_inject; assign n_flood = c_flood; assign n_l2 = c_l2; assign n_l3 = c_l3; assign n_drop = c_drop; assign n_dcp = c_dcp; assign n_miss = c_miss;
 endmodule

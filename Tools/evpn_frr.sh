@@ -72,7 +72,7 @@ setup() {
   ns gw ip link set lo up; ns gw ip link set ctl address $GWMAC mtu 1554 up; ns gw ip addr add 192.168.90.1/24 dev ctl
   ns gw ip link add vrf1 type vrf table 1001; ns gw ip link set vrf1 up
   for v in 100:81 200:82; do vid=${v%:*}; net=${v#*:}
-    ns gw ip link add br$vid type bridge ageing_time 36000000; ns gw ip link set br$vid address $GWMAC mtu 1500 master vrf1 up
+    ns gw ip link add br$vid type bridge; ns gw ip link set br$vid address $GWMAC mtu 1500 master vrf1 up   # default ageing (300 s): the card's activity bitmaps refresh entries in use
     ns gw ip addr add 192.168.$net.1/24 dev br$vid
     ns gw ip link add link ctl name ctl.$vid type vlan id $vid; ns gw ip link set ctl.$vid master br$vid up
     ns gw ip link add vxlan$vid type vxlan id 10$vid local 192.168.90.1 dstport 4789 nolearning

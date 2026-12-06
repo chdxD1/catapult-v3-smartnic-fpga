@@ -11,13 +11,16 @@ module tb_fwd;
     wire ovn, osopn, oeopn, oerrn; wire [5:0] olbn; wire [255:0] odn; wire enxn, enhn; wire [185:0] dxn, dhn;
     wire ovq, osopq, oeopq, oerrq; wire [5:0] olbq; wire [255:0] odq; wire enxq, enhq; wire [185:0] dxq, dhq;
     wire [31:0] cn [0:8]; wire [31:0] cq [0:8];
+    reg [7:0] act_addr = 0; reg act_cap = 0, learn_pop = 0; wire [31:0] act_q; wire [63:0] learn_q;
     fwd #(.SIDE_N(1)) n (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
         .tw_we(tw_we), .tw_sel(tw_sel), .tw_addr(tw_addr), .tw_data(tw_data), .iv(iv_n), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id),
         .ov(ovn), .osop(osopn), .oeop(oeopn), .oerr(oerrn), .olb(olbn), .od(odn), .en_x(enxn), .en_h(enhn), .desc_x(dxn), .desc_h(dhn),
+        .act_addr(act_addr), .act_cap(act_cap), .learn_pop(learn_pop), .act_q(act_q), .learn_q(learn_q),
         .n_punt(cn[0]), .n_inject(cn[1]), .n_flood(cn[2]), .n_l2(cn[3]), .n_l3(cn[4]), .n_drop(cn[5]), .n_dcp(cn[6]), .n_miss(cn[7]), .dbg(cn[8]));
     fwd #(.SIDE_N(0)) q (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
         .tw_we(tw_we), .tw_sel(tw_sel), .tw_addr(tw_addr), .tw_data(tw_data), .iv(iv_q), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id),
         .ov(ovq), .osop(osopq), .oeop(oeopq), .oerr(oerrq), .olb(olbq), .od(odq), .en_x(enxq), .en_h(enhq), .desc_x(dxq), .desc_h(dhq),
+        .act_addr(8'd0), .act_cap(1'b0), .learn_pop(1'b0), .act_q(), .learn_q(),
         .n_punt(cq[0]), .n_inject(cq[1]), .n_flood(cq[2]), .n_l2(cq[3]), .n_l3(cq[4]), .n_drop(cq[5]), .n_dcp(cq[6]), .n_miss(cq[7]), .dbg(cq[8]));
     task tw; input [3:0] sel; input [15:0] addr; input [127:0] data; begin @(negedge clk); tw_we = 1; tw_sel = sel; tw_addr = addr; tw_data = data; @(negedge clk); tw_we = 0; end endtask
     // table helpers (same layouts as the host tool)
@@ -98,6 +101,7 @@ module tb_fwd;
         set_mac(100, MA1, 1, 0, 0); set_mac(100, MB1, 0, 0, 100);
         set_nh(0, 0, 0, 0, 0, 0); set_nh(1, 1, 200, MC2, 0, 0); set_nh(2, 2, 0, MDD, 0, 24'd20001); set_nh(3, 3, 0, 0, 0, 0);
         set_route(1, 32'hC0A85200, 24, 1); set_route(1, 32'h0A000000, 8, 2); set_route(1, 32'h0A010000, 16, 3); set_def(1, 0);
+        set_route(1, 32'hC0A8510A, 32, 1);   // the neighbour /32 of the test frames' source IP (activity)
         set_vni(24'd10100, 0, 100, 0); set_vni(24'd20001, 1, 0, 1);
         repeat (4) @(negedge clk);
         // ---- N side (the Q instance sees the same frames but its expectations are queued separately: side bit) ----
@@ -116,6 +120,8 @@ module tb_fwd;
                                                                               send(1, 0, 1, NONE, D(4, 0, 0, 0, 0, 0, 0, 0));                 // 11 inject inner
         eth(VTM, GW, 4000, 16'h0806); pad(64);                                send(1, 1, 0, D(4, 0, 0, 0, 0, 0, 0, 0), NONE);                 // 12 inject underlay
         eth(MA1, MB1, 300, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40);           send(1, 0, 0, NONE, NONE);                                       // 13 no VLAN
+        eth(MA1, 48'h0000000000E5, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 1, 0, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), NONE); // 13a unknown source -> learn
+        eth(MA1, 48'h0000000000E5, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 1, 0, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), NONE); // 13b same again -> filtered
         // ---- Q side ----
         vxlan(MYIP, 4789, 24'd10100, MB1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40); send(0, 1, 0, D(6, 100, 0, 0, 0, 0, 0, 0), NONE);          // 14 decap to vlan
         vxlan(MYIP, 4789, 24'd10100, MA1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40); send(0, 0, 0, NONE, NONE);                                 // 15 split horizon
@@ -130,9 +136,27 @@ module tb_fwd;
         repeat (60) @(negedge clk);
         fwd_en = 0; eth(MA1, MB1, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 1, 0, D(0, 0, 0, 0, 0, 0, 0, 0), NONE); send(0, 1, 0, D(0, 0, 0, 0, 0, 0, 0, 0), NONE);
         repeat (60) @(negedge clk);
+        // ---- activity bitmaps and learn FIFO (N side) ----
+        begin : act
+            reg [31:0] h; reg [11:0] slot; reg [8:0] islot;
+            h = crc32_8b({MB1, 4'd0, 12'd100}); slot = {1'b0, h[10:0]};
+            act_addr = slot[11:5]; @(negedge clk); act_cap = ~act_cap; repeat (6) @(negedge clk);
+            if (act_q !== (32'd1 << slot[4:0])) begin nerr = nerr + 1; $display("MAC activity word %h exp bit %0d", act_q, slot[4:0]); end
+            act_cap = ~act_cap; repeat (6) @(negedge clk);
+            if (act_q !== 32'd0) begin nerr = nerr + 1; $display("MAC activity not cleared: %h", act_q); end
+            h = crc32_8b({16'd0, 8'd32, 8'd1, 32'hC0A8510A}); islot = h[8:0];
+            act_addr = 8'd128 | islot[8:5]; @(negedge clk); act_cap = ~act_cap; repeat (6) @(negedge clk);
+            if (act_q !== (32'd1 << islot[4:0])) begin nerr = nerr + 1; $display("IP activity word %h exp bit %0d", act_q, islot[4:0]); end
+            if (learn_q !== {1'b1, 3'd0, 12'd100, MA1}) begin nerr = nerr + 1; $display("learn 1: %h", learn_q); end
+            learn_pop = ~learn_pop; repeat (6) @(negedge clk);
+            if (learn_q !== {1'b1, 3'd0, 12'd100, 48'h0000000000E5}) begin nerr = nerr + 1; $display("learn 2: %h", learn_q); end
+            learn_pop = ~learn_pop; repeat (6) @(negedge clk);
+            if (learn_q[63] !== 1'b0) begin nerr = nerr + 1; $display("learn FIFO not empty: %h", learn_q); end
+            if (cn[8][15:8] !== 8'd0) begin nerr = nerr + 1; $display("learn drops %0d", cn[8][15:8]); end
+        end
         $display("checked %0d errors %0d | N: punt %0d inject %0d flood %0d l2 %0d l3 %0d drop %0d dcp %0d miss %0d under %0d", nchk, nerr, cn[0], cn[1], cn[2], cn[3], cn[4], cn[5], cn[6], cn[7], cn[8] >> 16);
         $display("Q: punt %0d inject %0d flood %0d l2 %0d l3 %0d drop %0d dcp %0d miss %0d under %0d", cq[0], cq[1], cq[2], cq[3], cq[4], cq[5], cq[6], cq[7], cq[8] >> 16);
-        if (nerr == 0 && nchk == 26) $display("PASS"); else $display("FAIL");
+        if (nerr == 0 && nchk == 28) $display("PASS"); else $display("FAIL");
         $finish;
     end
 endmodule

@@ -1,13 +1,16 @@
 # Platform Designer system for bitw (bump-in-the-wire): PCIe Gen3 x4 endpoint (1172:ca7a, subsystem 000A, BAR0 256 KB),
 # two 4-channel Native PHYs (phyn = ConnectX-4 Lx lanes at 12.890625 Gb/s, ATX PLL on Y6; phyq = QSFP lanes at
 # 10.3125 Gb/s, ATX PLL on Y5), sensors as qsfp40am. Register map (32-bit registers, 16-byte stride):
-#   0x0000 leds  0x0010 magic  0x0020 uptime  0x0030 scratch  0x0040 sysid (0xCA7A000E)  0x0050 pcie status
+#   0x0000 leds  0x0010 magic  0x0020 uptime  0x0030 scratch  0x0040 sysid (0xCA7A000F)  0x0050 pcie status
 #   0x00C0 gateway MAC low 32 bits, 0x00D0 gateway MAC high 16 bits (anycast gateway / router MAC = control VF MAC)
 #   0x00E0 control {[17] forwarding enable (tables), [16] punt/inject enable, [14:12] pcp, [11:0] control VLAN id}
 #   0x00F0..0x0120 hairpin FIFO (NIC side): frames in, drops, level, frames out
 #   0x0130 local VTEP IP   0x0140 table write address {[31:28] table, [15:0] index}   0x0150,0x0160,0x0170,0x0190 table write data D0..D3
 #   0x01A0 table write go (bit 0 toggles -> one write into both sides' copies). Tables (see fwd.v for entry layouts):
 #     0 VLAN (index vid)  1/2 MAC way 0/1 (crc32 of key)  3/4 VNI way 0/1  5 VTEP  6 routes {len-8, slot}  7 default route (vrf)  8 next hop
+#   0x01B0 activity word address {[7] 0 = MAC slots {way, index} (words 0..127) / 1 = /32 route slots (words 128..143)}
+#   0x01C0 activity control {[1] learn FIFO pop toggle, [0] capture toggle: latch the addressed word into 0x01D0 and clear it}
+#   0x01D0 captured activity word   0x01E0 learn FIFO head high {[31] valid, [27:16] vid, [15:0] mac[47:32]}   0x01F0 learn head low mac[31:0]
 #   0x0180 pio_temp (TSD)  0x0200 i2c1 (bus 1 retimer/QSFP)  0x0300 i2c (bus 2 sensors)
 #   side N (NIC lanes) at 0x400, side Q (QSFP lanes) at 0x700, each:
 #     +0x000 lctl: [3:0] TX polarity invert per lane, [7:4] rx_set_locktoref, [11:8] rx_set_locktodata, [12] capture arm
@@ -25,7 +28,7 @@
 #     +0x240 tx_mac debug {hold_q[15:0], 8'b0, gv, inframe, pz_act, pz_pend, blocked, holding, st[1:0]}
 #     +0x260 punted frames, +0x270 injected frames, +0x280 flooded frames
 #     +0x250 fifo debug {wused[12:0], 3'b0, wfull, tfull, rempty, tempty, 8'b0, inframe, tok_wait[2:0]} (FIFO fed by this RX)
-#     +0x290 editor (this TX) frames, +0x2A0 dropped, +0x2B0 encapsulated, +0x2C0 decapsulated, +0x2D0 fwd debug {underflows[15:0], 8'b0, rf_w, rf_r}
+#     +0x290 editor (this TX) frames, +0x2A0 dropped, +0x2B0 encapsulated, +0x2C0 decapsulated, +0x2D0 fwd debug {underflows[15:0], learn FIFO drops[7:0], rf_w, rf_r}
 #   capture RAMs (1024 x 128 bit per lane): side N lanes at 0x10000 + n*0x4000, side Q at 0x20000 + n*0x4000
 package require -exact qsys 25.1
 create_system bitw_sys
@@ -85,7 +88,8 @@ set pios {pio_leds Output 9 85 0x000  pio_magic Input 32 0 0x010  pio_uptime Inp
           pio_gwmaclo Output 32 0 0x0C0  pio_gwmachi Output 32 0 0x0D0  pio_ctl Output 32 0 0x0E0
           pio_hin Input 32 0 0x0F0  pio_hdrop Input 32 0 0x100  pio_hlvl Input 32 0 0x110  pio_hout Input 32 0 0x120
           pio_myip Output 32 0 0x130  pio_twaddr Output 32 0 0x140  pio_twd0 Output 32 0 0x150  pio_twd1 Output 32 0 0x160
-          pio_twd2 Output 32 0 0x170  pio_twd3 Output 32 0 0x190  pio_twgo Output 32 0 0x1A0}
+          pio_twd2 Output 32 0 0x170  pio_twd3 Output 32 0 0x190  pio_twgo Output 32 0 0x1A0
+          pio_actaddr Output 32 0 0x1B0  pio_actctl Output 32 0 0x1C0  pio_actq Input 32 0 0x1D0  pio_learnhi Input 32 0 0x1E0  pio_learnlo Input 32 0 0x1F0}
 set sidebase(n) 0x400
 set sidebase(q) 0x700
 set sideregs {lctl lstat freq0 freq1 freq2 freq3 am0 am1 am2 am3 bad0 bad1 bad2 bad3 blk0 blk1 blk2 blk3 align amg rxf rxcrc rxctrl rxshort fin fdrop flvl fout txf txpz txg fl2 fdrp fl3 fdcp fmiss txdbg ffdbg punt inject flood ef edrop eenc edec fdbg}
@@ -104,7 +108,7 @@ foreach {n dir w rv b} $pios {
     set_instance_parameter_value $n resetValue $rv
 }
 add_instance sysid altera_avalon_sysid_qsys
-set_instance_parameter_value sysid id 3396993038
+set_instance_parameter_value sysid id 3396993039
 add_instance i2c1 altera_avalon_i2c
 set_instance_parameter_value i2c1 FIFO_DEPTH 16
 add_instance i2c altera_avalon_i2c

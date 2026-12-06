@@ -12,6 +12,8 @@
   sudo tools/bitw.py --nh 1 local 200 02:00:00:00:02:20   |   --nh 2 remote 0 20001 00:11:22:33:44:dd   |   --nh 0 punt
   sudo tools/bitw.py --route 1 192.168.82.20/32 1   |   --default 1 0
   sudo tools/bitw.py --load topo.json         # everything above from one file (see evpn_test.sh)
+  sudo tools/bitw.py --activity              # read + clear the activity bitmaps: local MACs / neighbour /32s seen as source on the NIC side
+  sudo tools/bitw.py --learn                  # pop the learn FIFO: {vid, mac} of unknown (or moved) source MACs seen on the NIC side
   tools/evpnd.py keeps the tables equal to the kernel state of the gateway namespace (FRR EVPN control plane).
 After a power cycle the QSFP retimer is back at 25G: sudo tools/bitw.py --retimer-rate 10.3125 (never read the DAC EEPROM at 0x50).
 Register map and table layouts: bitw_sys.tcl, fwd.v. Hashes are zlib crc32 of the little-endian key (two ways: crc[10:0] / crc[26:16]).
@@ -21,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("qsfp40am", os.path.join(HERE, "qsfp40am.py"))
 q = importlib.util.module_from_spec(spec); spec.loader.exec_module(q)
 t = q.t
-SYSID = 0xCA7A000E
+SYSID = 0xCA7A000F
 SIDE = {"n": 0x400, "q": 0x700}
 CAP = {"n": 0x10000, "q": 0x20000}
 RATE = {"n": 201.416, "q": 161.133}
@@ -30,7 +32,8 @@ REG = {"lctl": 0x00, "lstat": 0x10, "freq": 0x20, "am": 0x60, "bad": 0xA0, "blk"
        "txf": 0x1C0, "txpz": 0x1D0, "txg": 0x1E0, "fl2": 0x1F0, "fdrp": 0x200, "fl3": 0x210, "fdcp": 0x220, "fmiss": 0x230, "txdbg": 0x240, "ffdbg": 0x250,
        "punt": 0x260, "inject": 0x270, "flood": 0x280, "ef": 0x290, "edrop": 0x2A0, "eenc": 0x2B0, "edec": 0x2C0, "fdbg": 0x2D0}
 GLB = {"gwmaclo": 0xC0, "gwmachi": 0xD0, "ctl": 0xE0, "hin": 0xF0, "hdrop": 0x100, "hlvl": 0x110, "hout": 0x120,
-       "myip": 0x130, "twaddr": 0x140, "twd0": 0x150, "twd1": 0x160, "twd2": 0x170, "twd3": 0x190, "twgo": 0x1A0}
+       "myip": 0x130, "twaddr": 0x140, "twd0": 0x150, "twd1": 0x160, "twd2": 0x170, "twd3": 0x190, "twgo": 0x1A0,
+       "actaddr": 0x1B0, "actctl": 0x1C0, "actq": 0x1D0, "learnhi": 0x1E0, "learnlo": 0x1F0}
 TBL = {"vlan": 0, "mac0": 1, "mac1": 2, "vni0": 3, "vni1": 4, "vtep": 5, "route": 6, "default": 7, "nh": 8}
 STATE = "/var/tmp/bitw_tables.json"
 NH_TYPES = {"punt": 0, "local": 1, "remote": 2, "drop": 3}
@@ -123,6 +126,26 @@ class Tables:
         if delete: self.st["nh"].pop(str(idx), None)
         else: self.st["nh"][str(idx)] = dict(type=typ, vid=vid, dmac=dmac, vtep=vtep, vni=vni)
         self.save()
+    # ---- feedback from the forwarding engine (NIC side) ----
+    def activity(self):
+        """capture and clear both activity bitmaps; returns (local MAC keys 'bd/mac', /32 route keys 'vrf/ip/32') seen as source"""
+        b = self.b; bits = {}
+        for w in range(144):
+            b.wr(GLB["actaddr"], w); b.wr(GLB["actctl"], b.rd(GLB["actctl"]) ^ 1); b.rd(GLB["actctl"])   # the read orders the toggle before the next read
+            v = b.rd(GLB["actq"])
+            if v: bits[w] = v
+        macs = [k for k, e in self.st["mac"].items() if e.get("remote") is None and bits.get((e["slot"][0] * 2048 + e["slot"][1]) >> 5, 0) >> ((e["slot"][0] * 2048 + e["slot"][1]) & 31) & 1]
+        rts = [k for k, e in self.st["route"].items() if e["slot"] >> 9 == 24 and bits.get(128 + ((e["slot"] & 511) >> 5), 0) >> (e["slot"] & 31) & 1]
+        return macs, rts
+    def learn(self, limit=64):
+        """pop the learn FIFO; returns [(vid, mac)]"""
+        b = self.b; out = []
+        while len(out) < limit:
+            hi = b.rd(GLB["learnhi"])
+            if not hi >> 31: break
+            lo = b.rd(GLB["learnlo"]); out.append(((hi >> 16) & 0xFFF, int2mac(((hi & 0xFFFF) << 32) | lo)))
+            b.wr(GLB["actctl"], b.rd(GLB["actctl"]) ^ 2); b.rd(GLB["actctl"])
+        return out
     def load(self, cfg, b):
         if "gw_mac" in cfg: m = mac2int(cfg["gw_mac"]); b.wr(GLB["gwmaclo"], m & 0xFFFFFFFF); b.wr(GLB["gwmachi"], m >> 32)
         if "my_ip" in cfg: b.wr(GLB["myip"], ip2int(cfg["my_ip"]))
@@ -158,7 +181,8 @@ def status(b, s):
     print(f"  rx_mac: frames {rd('rxf')}  crc errors {rd('rxcrc')}  pause/ctrl dropped {rd('rxctrl')}  runts {rd('rxshort')}   pause gen {'on' if ctl >> 23 & 1 else 'off'}")
     print(f"  fifo (fed by this RX): in {rd('fin')}  drops {rd('fdrop')}  level {rd('flvl')} words  out {rd('fout')}   |   this TX: frames {rd('txf')}  pause frames {rd('txpz')}  groups {rd('txg')}")
     fd = rd('fdbg')
-    print(f"  fwd: L2 {rd('fl2')}  routed {rd('fl3')}  decap->vlan {rd('fdcp')}  punted {rd('punt')}  injected {rd('inject')}  flooded {rd('flood')}  dropped {rd('fdrp')} (table misses {rd('fmiss')})  result underflows {fd >> 16}")
+    print(f"  fwd: L2 {rd('fl2')}  routed {rd('fl3')}  decap->vlan {rd('fdcp')}  punted {rd('punt')}  injected {rd('inject')}  flooded {rd('flood')}  dropped {rd('fdrp')} (table misses {rd('fmiss')})  result underflows {fd >> 16}"
+          + (f"  learn FIFO drops {(fd >> 8) & 255}  head {'valid' if b.rd(GLB['learnhi']) >> 31 else 'empty'}" if s == "n" else ""))
     print(f"  editor (this TX): frames {rd('ef')}  dropped {rd('edrop')}  encapsulated {rd('eenc')}  decapsulated {rd('edec')}" + (f"   hairpin fifo: in {b.rd(GLB['hin'])} drops {b.rd(GLB['hdrop'])} level {b.rd(GLB['hlvl'])} out {b.rd(GLB['hout'])}" if s == "n" else ""))
     td = rd('txdbg'); fdb = rd('ffdbg')
     print(f"  tx_mac: st {td & 3} holding {td >> 2 & 1} blocked {td >> 3 & 1} pz_pend {td >> 4 & 1} pz_act {td >> 5 & 1} inframe {td >> 6 & 1} gv {td >> 7 & 1} hold_q {td >> 16}   "
@@ -183,6 +207,7 @@ def main():
     ap.add_argument("--route", nargs=3, metavar=("VRF", "PREFIX/LEN", "NH")); ap.add_argument("--route-del", nargs=2, metavar=("VRF", "PREFIX/LEN")); ap.add_argument("--default", nargs=2, metavar=("VRF", "NH"))
     ap.add_argument("--nh", nargs="+", metavar="X", help="IDX punt | IDX drop | IDX local VID DMAC | IDX remote VTEPIDX VNI DMAC")
     ap.add_argument("--load", metavar="FILE", help="JSON topology file")
+    ap.add_argument("--activity", action="store_true", help="capture + clear the activity bitmaps (local MACs, neighbour /32 routes)"); ap.add_argument("--learn", action="store_true", help="pop the learn FIFO")
     ap.add_argument("--retimer-rate", choices=("10.3125", "10.9375", "12.5", "bypass", "retimed"), help="program the DS250DF810 on bus 1 (volatile: redo after every power cycle)"); ap.add_argument("--retimer", action="store_true", help="dump retimer registers"); ap.add_argument("--ltr", type=lambda s: int(s, 0)); ap.add_argument("--ltd", type=lambda s: int(s, 0))
     a = ap.parse_args()
     b = t.Bar0(t.find_device())
@@ -223,6 +248,8 @@ def main():
     if a.route: tb.route(int(a.route[0], 0), a.route[1], int(a.route[2], 0)); did_tables = True
     if a.route_del: tb.route(int(a.route_del[0], 0), a.route_del[1], delete=True); did_tables = True
     if a.default: tb.default(int(a.default[0], 0), int(a.default[1], 0)); did_tables = True
+    if a.activity: m, r = tb.activity(); print(f"active MACs: {m}\nactive /32 routes: {r}"); did_tables = True
+    if a.learn: print(f"learned: {tb.learn()}"); did_tables = True
     if a.tables: print(json.dumps(tb.st, indent=1)); return
     if did_tables: return
     sides = [a.side] if a.side else ["n", "q"]

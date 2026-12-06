@@ -93,8 +93,9 @@ module rx_mac (
         wp <= wp + {4'd0, a_v} + {4'd0, b_v};
         if (!q_empty) rp <= rp + 5'd1;
     end
-    wire         w_v   = !q_empty;
-    wire [264:0] w     = q[rp[3:0]];
+    reg          w_v = 1'b0;                         // FIFO output registered: the read mux is off the CRC path
+    reg  [264:0] w = 265'd0;
+    always @(posedge clk) begin w_v <= !q_empty; w <= q[rp[3:0]]; end
     wire         w_sop = w[263], w_eop = w[262], w_fe = w[264];
     wire [5:0]   w_lb  = w[261:256];
     wire [255:0] w_d   = w[255:0];

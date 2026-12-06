@@ -18,7 +18,9 @@ way; this daemon watches netlink and mirrors the result into the card:
   VTEP IP                                                   -> VTEP entry (IP, MAC of the underlay next hop)
 
 BUM traffic is replicated by the kernel (punt copy -> bridge -> vxlan device -> remote VTEPs), so the hardware flood
-VTEP is left unset. Everything is recomputed from a fresh dump after each netlink event (debounced) and diffed against
+VTEP is left unset. Feedback from the card: the learn FIFO ({vid, mac} of unknown or moved source MACs) becomes a
+dynamic FDB entry on ctl.V (-> FRR advertises it, the next sync programs it); every --refresh seconds the activity
+bitmaps refresh the FDB entries (ageing) and the SVI neighbours (reachable) of the MACs / IPs seen as source. Everything is recomputed from a fresh dump after each netlink event (debounced) and diffed against
 the state file bitw.py keeps, so only changed entries are written.
 
   sudo ip netns exec gw tools/evpnd.py [--my-ip IP] [--ctl-vid 4000] [--once] [--dry-run] [-v]
@@ -35,6 +37,9 @@ RTN_UNICAST, RTN_BLACKHOLE = 1, 6
 ZERO_MAC = "00:00:00:00:00:00"
 
 def log(*a): print(time.strftime("%H:%M:%S"), *a, flush=True)
+def sh(*cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode: log(f"  ! {' '.join(cmd)}: {r.stderr.strip()}")
 
 class Kernel:
     """one snapshot of the gateway namespace, interpreted as the EVPN model above"""
@@ -149,11 +154,11 @@ class Mirror:
             if d["vni"]: want["vni"][str(d["vni"])] = dict(l3=False, vid=d["vid"], vrf=0)
         for b, d in k.l3.items():
             want["vni"][str(d["vni"])] = dict(l3=True, vid=0, vrf=d["vrf"])
-        for (b, m) in k.fdb_local:
-            if b in k.l2: want["mac"][f"{k.l2[b]['vid']}/{m}"] = dict(remote=None, vid=k.l2[b]["vid"])
         for (x, m), ip in k.fdb_remote.items():
             b = k.vxlan_bd[x]
             if b in k.l2: want["mac"][f"{k.l2[b]['vid']}/{m}"] = dict(remote=self.vtep(ip, want), vid=0)
+        for (b, m) in k.fdb_local:                       # after the remote ones: a MAC seen locally wins (MAC move)
+            if b in k.l2: want["mac"][f"{k.l2[b]['vid']}/{m}"] = dict(remote=None, vid=k.l2[b]["vid"])
         def resolve(vrf, gw, oif):
             """next hop index for a route via gateway gw on interface oif (None = unresolved -> punt)"""
             if gw is None: return 0
@@ -237,13 +242,15 @@ def main():
     ap.add_argument("--once", action="store_true", help="sync once and exit"); ap.add_argument("--dry-run", action="store_true", dest="dry", help="print, do not write")
     ap.add_argument("--no-clear", action="store_true", dest="noclear", help="trust the state file instead of clearing the tables at start")
     ap.add_argument("--interval", type=float, default=10.0, help="periodic resync (s)"); ap.add_argument("-v", action="store_true", dest="verbose")
+    ap.add_argument("--refresh", type=float, default=30.0, help="activity poll: refresh kernel FDB entries / neighbours seen by the card (s, 0 = off)")
+    ap.add_argument("--learn-poll", type=float, default=0.5, dest="lpoll", help="learn FIFO poll interval (s, 0 = off)")
     a = ap.parse_args()
     b = bitw.t.Bar0(bitw.t.find_device())
     if b.rd(0x40) != bitw.SYSID: sys.exit(f"sysid 0x{b.rd(0x40):08x}: not the bitw bitstream")
     tb = bitw.Tables(b)
     if not a.noclear and not a.dry: tb.clear(); log("tables cleared")
     ipr = IPRoute(); ipr.bind()
-    mir = Mirror(tb, a.dry, a.verbose); first = True
+    mir = Mirror(tb, a.dry, a.verbose); first = True; next_learn = next_refresh = time.time() + 1.0
     while True:
         k = Kernel(ipr, a.myip, a.ctlvid, a.verbose)
         if first:
@@ -257,16 +264,35 @@ def main():
         for w in k.warn: log("  !", w)
         if n: log(f"{n} change(s)")
         if a.once: break
-        # wait for netlink events, debounce, periodic resync
-        deadline = time.time() + a.interval; dirty = False
+        # wait for netlink events (debounce 0.2 s), periodic resync; poll the learn FIFO and the activity bitmaps meanwhile
+        deadline = time.time() + a.interval; quiet_at = None
         while True:
-            to = (0.2 if dirty else max(0.0, deadline - time.time()))
-            r, _, _ = select.select([ipr.fileno()], [], [], to)
+            now = time.time(); waits = [deadline] + ([quiet_at] if quiet_at is not None else [])
+            if a.lpoll and not a.dry: waits.append(next_learn)
+            if a.refresh and not a.dry: waits.append(next_refresh)
+            r, _, _ = select.select([ipr.fileno()], [], [], max(0.0, min(waits) - now))
             if r:
                 try: ipr.get()
                 except Exception: pass
-                dirty = True; continue
-            break   # quiet for 0.2 s after an event, or the periodic deadline
+                quiet_at = time.time() + 0.2; continue
+            now = time.time()
+            if a.lpoll and not a.dry and now >= next_learn:
+                next_learn = now + a.lpoll
+                for vid, mac in tb.learn():
+                    bd = next((d for d in k.l2.values() if d["vid"] == vid), None)
+                    if bd: log(f"  learn {vid}/{mac} -> fdb on {k.name[bd['port']]}"); sh("bridge", "fdb", "replace", mac, "dev", k.name[bd["port"]], "master", "dynamic")
+            if a.refresh and not a.dry and now >= next_refresh:
+                next_refresh = now + a.refresh
+                macs, rts = tb.activity()
+                for key in macs:
+                    vid, mac = key.split("/"); bd = next((d for d in k.l2.values() if d["vid"] == int(vid)), None)
+                    if bd: sh("bridge", "fdb", "replace", mac, "dev", k.name[bd["port"]], "master", "dynamic")
+                for key in rts:
+                    nh = tb.st["nh"].get(str(tb.st["route"][key]["nh"]), {})
+                    bd = next((b for b, d in k.l2.items() if d["vid"] == nh.get("vid")), None)
+                    if nh.get("type") == "local" and bd: sh("ip", "neigh", "replace", key.split("/")[1], "lladdr", nh["dmac"], "dev", k.name[bd], "nud", "reachable")
+                if a.verbose and (macs or rts): log(f"  active: {len(macs)} MAC(s), {len(rts)} neighbour(s) refreshed")
+            if (quiet_at is not None and now >= quiet_at) or now >= deadline: break
 
 if __name__ == "__main__":
     main()
