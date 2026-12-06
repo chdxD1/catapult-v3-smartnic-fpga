@@ -8,7 +8,8 @@
 #   0x0130 local VTEP IP   0x0140 table write address {[31:28] table, [15:0] index}   0x0150,0x0160,0x0170,0x0190 table write data D0..D3
 #   0x01A0 table write go (bit 0 toggles -> one write into both sides' copies). Tables (see fwd.v for entry layouts):
 #     0 VLAN (index vid)  1/2 MAC way 0/1 (crc32 of key)  3/4 VNI way 0/1  5 VTEP  6 routes {len-8, slot}  7 default route (vrf)  8 next hop
-#   0x01B0 activity word address {[7] 0 = MAC slots {way, index} (words 0..127) / 1 = /32 route slots (words 128..143)}
+#     9 IPv6 route low 128 bits (prefix, held)  10 IPv6 route high 32 bits {nh, valid, len, vrf} at {length index, slot} = commit  11 IPv6 default (vrf)
+#   0x01B0 activity word address {[7] 0 = MAC slots {way, index} (words 0..127) / 1 = /32 route slots (words 128..143), /128 slots (144..159)}
 #   0x01C0 activity control {[1] learn FIFO pop toggle, [0] capture toggle: latch the addressed word into 0x01D0 and clear it}
 #   0x01D0 captured activity word   0x01E0 learn FIFO head high {[31] valid, [27:16] vid, [15:0] mac[47:32]}   0x01F0 learn head low mac[31:0]
 #   0x0180 pio_temp (TSD)  0x0200 i2c1 (bus 1 retimer/QSFP)  0x0300 i2c (bus 2 sensors)

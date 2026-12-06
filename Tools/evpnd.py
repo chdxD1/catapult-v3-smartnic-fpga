@@ -13,7 +13,8 @@ way; this daemon watches netlink and mirrors the result into the card:
   FDB entry MAC dev vxlanN dst IP (type-2 from FRR)         -> MAC (V, MAC) remote via VTEP(IP)
   route in the VRF table via gateway G dev brY (L3VNI)      -> route -> next hop remote (VTEP of RMAC, L3VNI, RMAC)
   route in the VRF table via gateway G dev brX (SVI)        -> route -> next hop local (V, MAC of G) / remote via L2VNI
-  neighbour G on brX (ARP)                                  -> route G/32 -> next hop local (V, MAC)
+  neighbour G on brX (ARP / ND)                             -> route G/32 or G/128 -> next hop local (V, MAC)
+  IPv6: the same (16 prefix-length tables, others expanded); local routes (SVI addresses) -> punt
   connected / unresolved / anything else                    -> punt;  blackhole -> drop
   VTEP IP                                                   -> VTEP entry (IP, MAC of the underlay next hop)
 
@@ -33,7 +34,7 @@ bitw = importlib.util.module_from_spec(spec); spec.loader.exec_module(bitw)
 AF_BRIDGE = 7
 NUD_VALID = 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x80      # reachable stale delay probe noarp permanent
 NUD_PERMANENT = 0x80
-RTN_UNICAST, RTN_BLACKHOLE = 1, 6
+RTN_UNICAST, RTN_LOCAL, RTN_BLACKHOLE = 1, 2, 6
 ZERO_MAC = "00:00:00:00:00:00"
 
 def log(*a): print(time.strftime("%H:%M:%S"), *a, flush=True)
@@ -56,6 +57,10 @@ class Kernel:
         addrs = {}
         for a in ipr.get_addr(family=socket.AF_INET):
             addrs.setdefault(a["index"], []).append((a.get_attr("IFA_ADDRESS"), a["prefixlen"]))
+        self.addr6 = {}
+        for a in ipr.get_addr(family=socket.AF_INET6):
+            ip = ipaddress.IPv6Address(a.get_attr("IFA_ADDRESS"))
+            if not ip.is_link_local: self.addr6.setdefault(a["index"], []).append(str(ip))
         # VTEP IP and control interface
         vx_local = {data[i].get_attr("IFLA_VXLAN_LOCAL") for i in links if kind[i] == "vxlan" and data[i]} - {None}
         self.my_ip = my_ip or (sorted(vx_local)[0] if vx_local else None)
@@ -92,9 +97,9 @@ class Kernel:
         self.l3_of_vrf = {d["vrf"]: b for b, d in self.l3.items()}
         # neighbours: IPv4 per (ifindex, ip) -> mac ; bridge FDB
         self.neigh = {}
-        for n in ipr.get_neighbours(family=socket.AF_INET):
+        for n in ipr.get_neighbours(family=socket.AF_INET) + ipr.get_neighbours(family=socket.AF_INET6):
             ip = n.get_attr("NDA_DST"); m = n.get_attr("NDA_LLADDR")
-            if n["state"] & NUD_VALID and m and ip and not ipaddress.IPv4Address(ip).is_multicast and not int(m[:2], 16) & 1:
+            if n["state"] & NUD_VALID and m and ip and not ipaddress.ip_address(ip).is_multicast and not int(m[:2], 16) & 1:
                 self.neigh[(n["ifindex"], ip)] = (m, n["state"])
         self.fdb_local = {}    # (bridge, mac) -> True
         self.fdb_remote = {}   # (vxlan ifindex, mac) -> remote ip
@@ -104,15 +109,17 @@ class Kernel:
             if i in self.vxlan_bd and dst: self.fdb_remote[(i, m)] = dst
             elif i in self.port_bd and not n["state"] & NUD_PERMANENT: self.fdb_local[(self.port_bd[i], m)] = True
         # routes per VRF table
-        self.routes = []   # (vrf idx, network, gateway, oif, type)
-        for r in ipr.get_routes(family=socket.AF_INET):
-            tbl = r.get_attr("RTA_TABLE") or r["table"]
-            if tbl not in self.vrf_idx or r["type"] not in (RTN_UNICAST, RTN_BLACKHOLE): continue
-            dst = r.get_attr("RTA_DST") or "0.0.0.0"
+        self.routes = []   # (vrf idx, network, hops, type); IPv6 local routes (the SVI addresses) are kept -> punt entries
+        for r in ipr.get_routes(family=socket.AF_INET) + ipr.get_routes(family=socket.AF_INET6):
+            tbl = r.get_attr("RTA_TABLE") or r["table"]; v6 = r["family"] == socket.AF_INET6
+            if tbl not in self.vrf_idx or r["type"] not in ((RTN_UNICAST, RTN_LOCAL, RTN_BLACKHOLE) if v6 else (RTN_UNICAST, RTN_BLACKHOLE)): continue
+            dst = r.get_attr("RTA_DST") or ("::" if v6 else "0.0.0.0")
+            net = ipaddress.ip_network(f"{dst}/{r['dst_len']}", strict=False)
+            if v6 and (net.is_link_local or net.is_multicast): continue
             hops = [(r.get_attr("RTA_GATEWAY"), r.get_attr("RTA_OIF"))]
             mp = r.get_attr("RTA_MULTIPATH")
             if mp: hops = [(h.get_attr("RTA_GATEWAY"), h["oif"]) for h in mp]
-            self.routes.append((self.vrf_idx[tbl], ipaddress.IPv4Network(f"{dst}/{r['dst_len']}"), hops, r["type"]))
+            self.routes.append((self.vrf_idx[tbl], net, hops, r["type"]))
         self.ipr = ipr
 
     def underlay_mac(self, ip):
@@ -138,7 +145,7 @@ class Mirror:
 
     def desired(self, k):
         """compute the wanted contents of every table from a kernel snapshot"""
-        want = {t: {} for t in ("vlan", "mac", "vni", "vtep", "route", "default", "nh")}
+        want = {t: {} for t in ("vlan", "mac", "vni", "vtep", "route", "default", "route6", "default6", "nh")}
         nh_keys = {}   # next hops used this round; indices stay stable across rounds (table slot 0 = punt)
         def nh(typ, vid=0, dmac=ZERO_MAC, vtep=0, vni=0):
             if typ == "punt": return 0
@@ -175,9 +182,10 @@ class Mirror:
                 return nh("local", vid=d["vid"], dmac=dmac)
             return 0
         for vrf, net, hops, typ in k.routes:
-            if 0 < net.prefixlen < 8: k.warn.append(f"vrf {vrf} {net}: prefix lengths 1..7 unsupported, skipped"); continue
-            idx = 3 if typ == RTN_BLACKHOLE else None
-            if typ != RTN_BLACKHOLE:
+            v6 = net.version == 6
+            if (not v6 and 0 < net.prefixlen < 8) or (v6 and 0 < net.prefixlen < 24): k.warn.append(f"vrf {vrf} {net}: prefix length unsupported, skipped"); continue
+            idx = 3 if typ == RTN_BLACKHOLE else 0 if typ == RTN_LOCAL else None
+            if idx is None:
                 for gw, oif in hops:
                     r = resolve(vrf, gw, oif)
                     if r is not None: idx = r; break
@@ -185,14 +193,16 @@ class Mirror:
                     idx = 0
                     if self.verbose: k.warn.append(f"vrf {vrf} {net}: next hop unresolved -> punt")
             if idx == 3: idx = nh("drop")
-            if net.prefixlen == 0: want["default"][str(vrf)] = dict(nh=idx)
-            else: want["route"][f"{vrf}/{net}"] = dict(nh=idx)
+            if net.prefixlen == 0: want["default6" if v6 else "default"][str(vrf)] = dict(nh=idx)
+            else: want["route6" if v6 else "route"][f"{vrf}/{net}"] = dict(nh=idx)
         for (oif, ip), (dmac, st) in k.neigh.items():
             if oif not in k.l2: continue
-            d = k.l2[oif]; key = f"{d['vrf']}/{ip}/32"
-            if key in want["route"] or not d["svi"]: continue
+            d = k.l2[oif]; a = ipaddress.ip_address(ip); v6 = a.version == 6
+            if v6 and (a.is_link_local or a.ipv4_mapped): continue
+            t = "route6" if v6 else "route"; key = f"{d['vrf']}/{ip}/{128 if v6 else 32}"
+            if key in want[t] or not (k.addr6.get(oif) if v6 else d["svi"]): continue
             rip = k.fdb_remote.get((d["vxlan"], dmac)) if d["vxlan"] else None
-            want["route"][key] = dict(nh=nh("remote", vtep=self.vtep(rip, want), vni=d["vni"], dmac=dmac) if rip else nh("local", vid=d["vid"], dmac=dmac))
+            want[t][key] = dict(nh=nh("remote", vtep=self.vtep(rip, want), vni=d["vni"], dmac=dmac) if rip else nh("local", vid=d["vid"], dmac=dmac))
         for (typ, vid, dmac, vtep, vni), idx in nh_keys.items():
             want["nh"][str(idx)] = dict(type=typ, vid=vid, dmac=dmac, vtep=vtep, vni=vni)
         self.nh_idx = dict(nh_keys)   # forget unused next hops
@@ -209,7 +219,7 @@ class Mirror:
     def apply(self, want):
         """write the difference between the state file and the wanted state; returns number of changes"""
         cur = self.tb.st; n = 0
-        def same(a, b): return {x: y for x, y in a.items() if x != "slot"} == b
+        def same(a, b): return {x: y for x, y in a.items() if x not in ("slot", "slots")} == b
         def chg(t, key, v, delete=False):
             nonlocal n; n += 1
             log(f"  {'-' if delete else '+'} {t} {key} {'' if delete else v}")
@@ -224,11 +234,14 @@ class Mirror:
             elif t == "route":
                 vrf, pfx = key.split("/", 1); tb.route(int(vrf), pfx, v.get("nh", 0), delete=delete)
             elif t == "default": tb.default(int(key), v.get("nh", 0), delete=delete)
+            elif t == "route6":
+                vrf, pfx = key.split("/", 1); tb.route6(int(vrf), pfx, v.get("nh", 0), delete=delete)
+            elif t == "default6": tb.default6(int(key), v.get("nh", 0), delete=delete)
         # deletes first (routes before next hops, MACs before VTEPs), then adds (VTEPs and next hops before their users)
-        for t in ("route", "default", "mac", "vni", "vlan", "nh", "vtep"):
+        for t in ("route", "default", "route6", "default6", "mac", "vni", "vlan", "nh", "vtep"):
             for key in list(cur[t]):
                 if key not in want[t]: chg(t, key, cur[t][key], delete=True)
-        for t in ("vtep", "nh", "vlan", "vni", "mac", "route", "default"):
+        for t in ("vtep", "nh", "vlan", "vni", "mac", "route", "default", "route6", "default6"):
             for key, v in want[t].items():
                 if key not in cur[t] or not same(cur[t][key], v):
                     try: chg(t, key, v)
@@ -288,7 +301,7 @@ def main():
                     vid, mac = key.split("/"); bd = next((d for d in k.l2.values() if d["vid"] == int(vid)), None)
                     if bd: sh("bridge", "fdb", "replace", mac, "dev", k.name[bd["port"]], "master", "dynamic")
                 for key in rts:
-                    nh = tb.st["nh"].get(str(tb.st["route"][key]["nh"]), {})
+                    nh = tb.st["nh"].get(str((tb.st["route6"] if ":" in key else tb.st["route"])[key]["nh"]), {})
                     bd = next((b for b, d in k.l2.items() if d["vid"] == nh.get("vid")), None)
                     if nh.get("type") == "local" and bd: sh("ip", "neigh", "replace", key.split("/")[1], "lladdr", nh["dmac"], "dev", k.name[bd], "nud", "reachable")
                 if a.verbose and (macs or rts): log(f"  active: {len(macs)} MAC(s), {len(rts)} neighbour(s) refreshed")

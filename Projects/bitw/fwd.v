@@ -11,6 +11,8 @@
 //               (next hop local -> h act 7; remote -> x act 8 into the L3VNI; punt/miss -> punt); everything else -> punt
 //             broadcast/multicast -> VXLAN flood to the VLAN's flood VTEP (x) + punt copy (h)
 //             unicast: MAC hit remote -> x act 5 (L2VNI); hit local -> h pass; miss -> flood VTEP
+//             IPv6 is routed the same way (16 hash tables for the prefix lengths in L6 + default); link-local and multicast
+//               destinations and the SVI's own addresses (/128 punt routes from the host) are punted
 //  Fabric     IPv4 to my VTEP IP, UDP 4789: VNI miss -> drop
 //             L2VNI: inner dst = gateway MAC -> route (local next hop -> x act 7 on the decapsulated frame, else punt
 //               act 9 = decap + control tag + VLAN tag); otherwise deliver to the VLAN (x act 6; a remote MAC hit is dropped)
@@ -44,24 +46,25 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     output wire         en_x, en_h,
     output wire [185:0] desc_x, desc_h,
     // activity bitmaps and learn FIFO (NIC side; toggles come from the host clock domain)
-    input  wire [7:0]   act_addr,                   // 32-bit word: 0..127 MAC slots {way, index}, 128..143 /32 route slots
+    input  wire [7:0]   act_addr,                   // 32-bit word: 0..127 MAC slots {way, index}, 128..143 /32 route slots, 144..159 /128 route slots
     input  wire         act_cap, learn_pop,
     output reg  [31:0]  act_q = 32'd0,
     output wire [63:0]  learn_q,                    // {valid, 3'b0, vid[11:0], mac[47:0]}
     output wire [31:0]  n_punt, n_inject, n_flood, n_l2, n_l3, n_drop, n_dcp, n_miss, dbg
 );
     `include "hash32.v"
-    // ---------------- capture of the first three words and launch ----------------
-    reg [255:0] w0 = 0, w1 = 0;
+    // ---------------- capture of the first four words and launch ----------------
+    reg [255:0] w0 = 0, w1 = 0, w2 = 0;
     reg [15:0]  widx = 16'd0;
     reg         inframe = 1'b0;
-    wire        launch = iv && ((inframe && widx == 16'd2) || (ieop && (isop || widx == 16'd1)));
-    // words 0..2 of the frame at launch (missing words read as zero)
-    wire [767:0] Fx = isop ? {512'd0, id} : (widx == 16'd1 ? {256'd0, id, w0} : {id, w1, w0});
+    wire        launch = iv && ((inframe && widx == 16'd3) || (ieop && (isop || widx == 16'd1 || widx == 16'd2)));
+    // words 0..3 of the frame at launch (missing words read as zero); word 3 is needed for an inner IPv6 destination
+    wire [1023:0] Fx = isop ? {768'd0, id} : (widx == 16'd1 ? {512'd0, id, w0} : (widx == 16'd2 ? {256'd0, id, w1, w0} : {id, w2, w1, w0}));
     always @(posedge clk) if (iv) begin
         if (isop) begin w0 <= id; widx <= 16'd1; inframe <= !ieop; end
-        else begin if (widx == 16'd1) w1 <= id; widx <= widx + 16'd1; if (ieop) inframe <= 1'b0; end
+        else begin if (widx == 16'd1) w1 <= id; if (widx == 16'd2) w2 <= id; widx <= widx + 16'd1; if (ieop) inframe <= 1'b0; end
     end
+    function [127:0] be16; input [1023:0] f; input [7:0] off; integer i; begin for (i = 0; i < 16; i = i + 1) be16[8*(15-i) +: 8] = f[8*(off+i) +: 8]; end endfunction
     // field extraction (wire byte order)
     wire [47:0] dmac  = {Fx[7:0], Fx[15:8], Fx[23:16], Fx[31:24], Fx[39:32], Fx[47:40]};
     wire        bcast = Fx[0];
@@ -72,6 +75,9 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     wire        inner_tag = (Fx[8*16 +: 16] == 16'h0081);
     wire [7:0]  l3 = tag0 ? 8'd18 : 8'd14;
     wire        is_ip4 = (etype == 16'h0800) && (Fx[8*l3 + 4 +: 4] == 4'd4);
+    wire        is_ip6 = (etype == 16'h86DD) && (Fx[8*l3 + 4 +: 4] == 4'd6);
+    wire [127:0] dip6  = be16(Fx, l3 + 8'd24), sip6 = be16(Fx, l3 + 8'd8);
+    wire [7:0]  ttl_x  = is_ip6 ? Fx[8*(l3 + 7) +: 8] : Fx[8*(l3 + 8) +: 8];       // TTL or hop limit
     wire        is_arp = (etype == 16'h0806);
     wire [7:0]  ttl    = Fx[8*(l3 + 8) +: 8];
     wire [7:0]  proto  = Fx[8*(l3 + 9) +: 8];
@@ -83,18 +89,25 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     wire        i_bcast = Fx[8*50];
     wire [15:0] i_etype = {Fx[8*62 +: 8], Fx[8*63 +: 8]};
     wire        i_is_ip4 = (i_etype == 16'h0800) && (Fx[8*64 + 4 +: 4] == 4'd4);
+    wire        i_is_ip6 = (i_etype == 16'h86DD) && (Fx[8*64 + 4 +: 4] == 4'd6);
+    wire [127:0] i_dip6 = be16(Fx, 8'd88);
+    wire [7:0]  i_ttl_x = i_is_ip6 ? Fx[8*71 +: 8] : Fx[8*72 +: 8];
     wire [7:0]  i_ttl  = Fx[8*72 +: 8];
     wire [31:0] i_dip  = {Fx[8*80 +: 8], Fx[8*81 +: 8], Fx[8*82 +: 8], Fx[8*83 +: 8]};
     wire        is_ctl = tag0 && (vid0 == ctl_vid);
     wire [47:0] smac  = {Fx[8*6 +: 8], Fx[8*7 +: 8], Fx[8*8 +: 8], Fx[8*9 +: 8], Fx[8*10 +: 8], Fx[8*11 +: 8]};
     wire [31:0] sip   = {Fx[8*(l3+12) +: 8], Fx[8*(l3+13) +: 8], Fx[8*(l3+14) +: 8], Fx[8*(l3+15) +: 8]};
     // context carried to the decision stage
-    localparam CW = 1+1+12+3+1+1+8+32+1+1+1+24+48+1+1+8+32+48+48+32;
-    wire [CW-1:0] ctx_in = {bcast, tag0, vid0, pcp0, is_ip4, is_arp, ttl, dip, inner_tag, is_ctl, is_vx, vni, i_dmac, i_bcast, i_is_ip4, i_ttl, i_dip, dmac, smac, sip};
+    localparam CW = 1+1+12+3+1+1+8+32+1+1+1+24+48+1+1+8+32+48+48+32 + 1+128+128+1+128;
+    wire [CW-1:0] ctx_in = {bcast, tag0, vid0, pcp0, is_ip4, is_arp, ttl_x, dip, inner_tag, is_ctl, is_vx, vni, i_dmac, i_bcast, i_is_ip4, i_ttl_x, i_dip, dmac, smac, sip,
+                            is_ip6, dip6, sip6, i_is_ip6, i_dip6};
     // ---------------- table RAMs ----------------
     wire we_vlan = tw_we && tw_sel == 4'd0, we_mac0 = tw_we && tw_sel == 4'd1, we_mac1 = tw_we && tw_sel == 4'd2;
     wire we_vni0 = tw_we && tw_sel == 4'd3, we_vni1 = tw_we && tw_sel == 4'd4, we_vtep = tw_we && tw_sel == 4'd5;
     wire we_rt = tw_we && tw_sel == 4'd6, we_def = tw_we && tw_sel == 4'd7, we_nh = tw_we && tw_sel == 4'd8;
+    wire we_rt6 = tw_we && tw_sel == 4'd10, we_def6 = tw_we && tw_sel == 4'd11;
+    reg  [127:0] hold6 = 0;                           // low half of an IPv6 route entry (table 9), committed by the table-10 write
+    always @(posedge clk) if (tw_we && tw_sel == 4'd9) hold6 <= tw_data;
     // ---------------- pipeline ----------------
     // P0 launch registered | P1 VNI address | P2 VNI q + compare | P3 VNI result -> VLAN address | P4 VLAN address reg | P5 q
     // P6 VLAN entry E, keys -> hashes | P7 MAC/route addresses | P8 q + compares | P9 results | P10 longest match -> NH address
@@ -126,9 +139,14 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     `define C_IIP4(c)   c[CW-136]
     `define C_ITTL(c)   c[CW-144 +: 8]
     `define C_IDIP(c)   c[CW-176 +: 32]
-    `define C_DMAC(c)   c[127:80]
-    `define C_SMAC(c)   c[79:32]
-    `define C_SIP(c)    c[31:0]
+    `define C_DMAC(c)   c[513:466]
+    `define C_SMAC(c)   c[465:418]
+    `define C_SIP(c)    c[417:386]
+    `define C_IP6(c)    c[385]
+    `define C_DIP6(c)   c[384:257]
+    `define C_SIP6(c)   c[256:129]
+    `define C_IIP6(c)   c[128]
+    `define C_IDIP6(c)  c[127:0]
     // --- VNI (fabric side only; 2 ways x 512 x 48: [23:0] vni, [24] valid, [25] l3, [39:28] vid, [47:40] vrf) ---
     wire [31:0] h_vni = crc32_4b({8'd0, `C_VNI(pc[0])});
     reg  [8:0]  a_vni0 = 0, a_vni1 = 0;
@@ -168,6 +186,9 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     wire [7:0]  vrf5  = (!SIDE_N[0] && vni_l3_p[6]) ? vni_vrf_p[6] : E[23:16];
     wire [47:0] kmac5 = SIDE_N[0] ? `C_DMAC(pc[6]) : `C_IDMAC(pc[6]);
     wire [31:0] kip5  = SIDE_N[0] ? `C_DIP(pc[6]) : `C_IDIP(pc[6]);
+    wire [127:0] kip6_5 = SIDE_N[0] ? `C_DIP6(pc[6]) : `C_IDIP6(pc[6]);
+    // IPv6 prefixes are folded to 48 bits before the 64-bit hash: {len, vrf, fold}
+    function [63:0] key6; input [7:0] len; input [7:0] vrf; input [127:0] p; reg [63:0] f; begin f = p[127:64] ^ p[63:0]; key6 = {len, vrf, f[47:0] ^ {f[63:48], 32'd0}}; end endfunction
     // --- MAC (2 ways x 2048 x 92: [63:0] key = {mac, 4'b0, bd}, [64] valid, [65] remote, [79:72] vtep, [91:80] vid) ---
     wire [63:0] kmac64 = {kmac5, 4'd0, bd5};
     wire [31:0] h_mac = crc32_8b(kmac64);
@@ -195,6 +216,7 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     // --- source MAC (NIC side): own copies of both MAC ways, hit -> slot {way, index} at P9 ---
     reg         s_hit = 0, s_rem = 0; reg [11:0] s_slot = 0;
     reg         i_hit = 0; reg [8:0] i_slot = 0;
+    reg         i6_hit = 0; reg [8:0] i6_slot = 0;
     generate if (SIDE_N) begin : src
         wire [63:0] ksmac64 = {`C_SMAC(pc[6]), 4'd0, bd5};
         wire [31:0] h_smac = crc32_8b(ksmac64);
@@ -216,12 +238,19 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
         always @(posedge clk) begin a_i <= h_sip[8:0]; a_iq <= a_i; vrf_i <= vrf5; vrf_iq <= vrf_i; sip7 <= `C_SIP(pc[6]); sip8 <= sip7; end
         sdp_ram #(64, 9) r_i (.clk(clk), .we(we_rt && tw_addr[13:9] == 5'd24), .waddr(tw_addr[8:0]), .wdata(tw_data[63:0]), .raddr(a_i), .q(q_i));
         always @(posedge clk) begin i_hit <= q_i[48] && (q_i[47:40] == 8'd32) && (q_i[39:32] == vrf_iq) && (q_i[31:0] == sip8); i_slot <= a_iq; end
+        // source IPv6 in the /128 table of the VLAN's VRF
+        wire [31:0] h_sip6 = crc32_8b(key6(8'd128, vrf5, `C_SIP6(pc[6])));
+        reg  [8:0]  a_j = 0, a_jq = 0; reg [127:0] sip67 = 0, sip68 = 0;
+        wire [159:0] q_j;
+        always @(posedge clk) begin a_j <= h_sip6[8:0]; a_jq <= a_j; sip67 <= `C_SIP6(pc[6]); sip68 <= sip67; end
+        sdp_ram #(160, 9) r_j (.clk(clk), .we(we_rt6 && tw_addr[13:9] == 5'd15), .waddr(tw_addr[8:0]), .wdata({tw_data[31:0], hold6}), .raddr(a_j), .q(q_j));
+        always @(posedge clk) begin i6_hit <= q_j[144] && (q_j[143:136] == 8'd128) && (q_j[135:128] == vrf_iq) && (q_j[127:0] == sip68); i6_slot <= a_jq; end
     end endgenerate
-    reg s_hit_p [10:NP]; reg s_rem_p [10:NP]; reg [11:0] s_slot_p [10:NP]; reg i_hit_p [10:NP]; reg [8:0] i_slot_p [10:NP];
-    initial for (k = 10; k <= NP; k = k + 1) begin s_hit_p[k] = 0; s_rem_p[k] = 0; s_slot_p[k] = 0; i_hit_p[k] = 0; i_slot_p[k] = 0; end
+    reg s_hit_p [10:NP]; reg s_rem_p [10:NP]; reg [11:0] s_slot_p [10:NP]; reg i_hit_p [10:NP]; reg [8:0] i_slot_p [10:NP]; reg i6_hit_p [10:NP]; reg [8:0] i6_slot_p [10:NP];
+    initial for (k = 10; k <= NP; k = k + 1) begin s_hit_p[k] = 0; s_rem_p[k] = 0; s_slot_p[k] = 0; i_hit_p[k] = 0; i_slot_p[k] = 0; i6_hit_p[k] = 0; i6_slot_p[k] = 0; end
     always @(posedge clk) begin
-        s_hit_p[10] <= s_hit; s_rem_p[10] <= s_rem; s_slot_p[10] <= s_slot; i_hit_p[10] <= i_hit; i_slot_p[10] <= i_slot;
-        for (k = 11; k <= NP; k = k + 1) begin s_hit_p[k] <= s_hit_p[k-1]; s_rem_p[k] <= s_rem_p[k-1]; s_slot_p[k] <= s_slot_p[k-1]; i_hit_p[k] <= i_hit_p[k-1]; i_slot_p[k] <= i_slot_p[k-1]; end
+        s_hit_p[10] <= s_hit; s_rem_p[10] <= s_rem; s_slot_p[10] <= s_slot; i_hit_p[10] <= i_hit; i_slot_p[10] <= i_slot; i6_hit_p[10] <= i6_hit; i6_slot_p[10] <= i6_slot;
+        for (k = 11; k <= NP; k = k + 1) begin s_hit_p[k] <= s_hit_p[k-1]; s_rem_p[k] <= s_rem_p[k-1]; s_slot_p[k] <= s_slot_p[k-1]; i_hit_p[k] <= i_hit_p[k-1]; i_slot_p[k] <= i_slot_p[k-1]; i6_hit_p[k] <= i6_hit_p[k-1]; i6_slot_p[k] <= i6_slot_p[k-1]; end
     end
     // --- routes: one hash table per prefix length 8..32 (512 x 64: [31:0] prefix [39:32] vrf [47:40] len [48] valid [63:52] nh) ---
     wire [24:0]  rt_hit;
@@ -248,15 +277,41 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     sdp_ram #(16, 8) r_def (.clk(clk), .we(we_def), .waddr(tw_addr[7:0]), .wdata(tw_data[15:0]), .raddr(a_def), .q(q_def));
     reg def_hit = 0; reg [11:0] def_nh = 0;
     always @(posedge clk) begin def_hit <= q_def[0]; def_nh <= q_def[15:4]; end                  // P9
-    // P10: longest match
+    // --- IPv6 routes: 16 hash tables for the prefix lengths in L6 (512 x 160: [127:0] prefix [135:128] vrf [143:136] len [144] valid
+    //     [159:148] nh); an entry is written in two steps: table 9 = low 128 bits (held), table 10 = high 32 bits + commit ---
+    localparam [127:0] L6 = {8'd128, 8'd127, 8'd124, 8'd120, 8'd112, 8'd96, 8'd80, 8'd64, 8'd60, 8'd56, 8'd52, 8'd48, 8'd44, 8'd40, 8'd36, 8'd32};
+    wire [15:0]  rt6_hit;
+    wire [11:0]  rt6_nh [0:15];
+    reg  [127:0] kip6_q7 = 0, kip6_q = 0;
+    always @(posedge clk) begin kip6_q7 <= kip6_5; kip6_q <= kip6_q7; end
+    generate for (g = 0; g < 16; g = g + 1) begin : rt6
+        localparam [7:0] LEN = L6[8*g +: 8];
+        localparam [127:0] MASK = ~(128'hFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF >> LEN);
+        wire [31:0] h = crc32_8b(key6(LEN, vrf5, kip6_5 & MASK));
+        reg  [8:0]  a = 0;
+        wire [159:0] q;
+        always @(posedge clk) a <= h[8:0];
+        sdp_ram #(160, 9) r (.clk(clk), .we(we_rt6 && tw_addr[13:9] == g), .waddr(tw_addr[8:0]), .wdata({tw_data[31:0], hold6}), .raddr(a), .q(q));
+        reg hit = 0; reg [11:0] nh = 0;
+        always @(posedge clk) begin hit <= q[144] && (q[143:136] == LEN) && (q[135:128] == vrf_q) && (q[127:0] == (kip6_q & MASK)); nh <= q[159:148]; end
+        assign rt6_hit[g] = hit; assign rt6_nh[g] = nh;
+    end endgenerate
+    wire [15:0] q_def6;
+    sdp_ram #(16, 8) r_def6 (.clk(clk), .we(we_def6), .waddr(tw_addr[7:0]), .wdata(tw_data[15:0]), .raddr(a_def), .q(q_def6));
+    reg def6_hit = 0; reg [11:0] def6_nh = 0;
+    always @(posedge clk) begin def6_hit <= q_def6[0]; def6_nh <= q_def6[15:4]; end              // P9
+    // P10: longest match (IPv4 or IPv6 tables by the frame's family)
     reg         l3_hit = 0; reg [11:0] nh_idx = 0;
     integer m;
-    reg         f_hit; reg [11:0] f_nh;
+    reg         f_hit, f_hit6; reg [11:0] f_nh, f_nh6;
     always @* begin
         f_hit = def_hit; f_nh = def_nh;
         for (m = 0; m < 25; m = m + 1) if (rt_hit[m]) begin f_hit = 1'b1; f_nh = rt_nh[m]; end   // highest index = longest wins
+        f_hit6 = def6_hit; f_nh6 = def6_nh;
+        for (m = 0; m < 16; m = m + 1) if (rt6_hit[m]) begin f_hit6 = 1'b1; f_nh6 = rt6_nh[m]; end
     end
-    always @(posedge clk) begin l3_hit <= f_hit; nh_idx <= f_nh; end
+    wire v6_9 = SIDE_N[0] ? `C_IP6(pc[9]) : `C_IIP6(pc[9]);
+    always @(posedge clk) begin l3_hit <= v6_9 ? f_hit6 : f_hit; nh_idx <= v6_9 ? f_nh6 : f_nh; end
     reg l3_hit_p [11:NP];
     initial for (k = 11; k <= NP; k = k + 1) l3_hit_p[k] = 0;
     always @(posedge clk) begin l3_hit_p[11] <= l3_hit; for (k = 12; k <= NP; k = k + 1) l3_hit_p[k] <= l3_hit_p[k-1]; end
@@ -272,8 +327,8 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     always @(posedge clk) begin NH_p[14] <= NH; for (k = 15; k <= NP; k = k + 1) NH_p[k] <= NH_p[k-1]; end
     // --- VTEP (256 x 80: [31:0] ip [79:32] mac) --- index chosen at P13: next hop's for routed frames, else MAC entry's, else flood
     wire [CW-1:0] c13 = pc[13];
-    wire        l3path13 = SIDE_N[0] ? (`C_DMAC(c13) == gw_mac) && `C_IP4(c13)
-                                     : (`C_VX(c13) && (vni_l3_p[13] || (`C_IDMAC(c13) == gw_mac)) && `C_IIP4(c13));
+    wire        l3path13 = SIDE_N[0] ? (`C_DMAC(c13) == gw_mac) && (`C_IP4(c13) || `C_IP6(c13))
+                                     : (`C_VX(c13) && (vni_l3_p[13] || (`C_IDMAC(c13) == gw_mac)) && (`C_IIP4(c13) || `C_IIP6(c13)));
     wire [7:0]  vtep_sel = l3path13 ? NH[71:64] : (mac_hit_p[13] && mac_rem_p[13]) ? mac_vtep_p[13] : E_p[13][15:8];
     reg  [7:0]  a_vtep = 0;
     wire [79:0] q_vtep;
@@ -302,9 +357,13 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     reg  [171:0] r_dx, r_dh;
     reg  [2:0]   r_cnt;                                   // counter select: 0 none 1 punt 2 inject 3 flood 4 l2 5 l3 6 drop 7 dcp
     reg          r_miss;
-    wire         to_me   = SIDE_N[0] ? (`C_DIP(c) == e_svi) : (`C_IDIP(c) == e_svi);
+    wire         ip_n    = `C_IP4(c) || `C_IP6(c);                            // routable families (outer / inner)
+    wire         ip_i    = `C_IIP4(c) || `C_IIP6(c);
+    wire         to_me   = SIDE_N[0] ? (`C_IP4(c) && `C_DIP(c) == e_svi) : (`C_IIP4(c) && `C_IDIP(c) == e_svi);   // IPv6 SVI addresses are /128 punt routes
+    wire [127:0] d6      = SIDE_N[0] ? `C_DIP6(c) : `C_IDIP6(c);
+    wire         nort6   = (SIDE_N[0] ? `C_IP6(c) : `C_IIP6(c)) && (d6[127:118] == 10'h3FA || d6[127:120] == 8'hFF);   // link-local / multicast: never routed
     wire [7:0]   ttl_eff = SIDE_N[0] ? `C_TTL(c) : `C_ITTL(c);
-    wire         l3ok    = e_l3 && !to_me && (ttl_eff > 8'd1) && l3_hit_p[16] && (nh_type == 2'd1 || nh_type == 2'd2);
+    wire         l3ok    = e_l3 && !to_me && !nort6 && (ttl_eff > 8'd1) && l3_hit_p[16] && (nh_type == 2'd1 || nh_type == 2'd2);
     wire [171:0] PUNT_H  = D(4'd3, ctl_vid, ctl_pcp, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0);
     wire [171:0] ENCAP_X = D(4'd5, 12'd0, 3'd0, e_l2vni, 48'd0, vt_ip, vt_mac, 1'b0);
     always @* begin
@@ -317,10 +376,10 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
             end else if (!e_valid) begin r_cnt = 3'd6; r_miss = 1'b1; end
             else if (e_punt) begin r_en_h = 1'b1; r_dh = PUNT_H; r_cnt = 3'd1; end
             else if (`C_DMAC(c) == gw_mac) begin
-                if (`C_IP4(c) && l3ok) begin
+                if (ip_n && l3ok) begin
                     if (nh_type == 2'd1) begin r_en_h = 1'b1; r_dh = D(4'd7, nh_vid, 3'd0, 24'd0, nh_dmac, 32'd0, 48'd0, 1'b0); r_cnt = 3'd5; end
                     else begin r_en_x = 1'b1; r_dx = D(4'd8, 12'd0, 3'd0, nh_vni, nh_dmac, vt_ip, vt_mac, 1'b0); r_cnt = 3'd5; end
-                end else if (`C_IP4(c) && e_l3 && l3_hit_p[16] && nh_type == 2'd3 && !to_me) r_cnt = 3'd6;   // route says drop
+                end else if (ip_n && e_l3 && l3_hit_p[16] && nh_type == 2'd3 && !to_me && !nort6) r_cnt = 3'd6;   // route says drop
                 else begin r_en_h = 1'b1; r_dh = PUNT_H; r_cnt = 3'd1; end
             end else if (`C_BCAST(c)) begin
                 r_en_x = e_flood; r_dx = ENCAP_X; r_en_h = punt_en; r_dh = PUNT_H; r_cnt = 3'd3;
@@ -331,13 +390,13 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
             if (!`C_VX(c)) begin r_en_x = 1'b1; r_dx = D(4'd3, ctl_vid, ctl_pcp, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); r_cnt = 3'd1; end
             else if (!vni_hit_p[16]) begin r_cnt = 3'd6; r_miss = 1'b1; end
             else if (vni_l3_p[16]) begin
-                if (`C_IIP4(c) && l3_hit_p[16] && nh_type == 2'd1 && (ttl_eff > 8'd1)) begin
+                if (ip_i && !nort6 && l3_hit_p[16] && nh_type == 2'd1 && (ttl_eff > 8'd1)) begin
                     r_en_x = 1'b1; r_dx = D(4'd7, nh_vid, 3'd0, 24'd0, nh_dmac, 32'd0, 48'd0, 1'b1); r_cnt = 3'd5;
-                end else if (`C_IIP4(c) && l3_hit_p[16] && nh_type == 2'd3) r_cnt = 3'd6;
+                end else if (ip_i && !nort6 && l3_hit_p[16] && nh_type == 2'd3) r_cnt = 3'd6;
                 else begin r_en_x = 1'b1; r_dx = D(4'd3, ctl_vid, ctl_pcp, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); r_cnt = 3'd1; end   // raw punt
             end else begin                                                       // L2VNI
                 if (`C_IDMAC(c) == gw_mac) begin
-                    if (`C_IIP4(c) && e_valid && l3ok && nh_type == 2'd1) begin
+                    if (ip_i && e_valid && l3ok && nh_type == 2'd1) begin
                         r_en_x = 1'b1; r_dx = D(4'd7, nh_vid, 3'd0, 24'd0, nh_dmac, 32'd0, 48'd0, 1'b1); r_cnt = 3'd5;
                     end else begin r_en_x = 1'b1; r_dx = D(4'd9, vni_vid_p[16], 3'd0, 24'd0, 48'd0, 32'd0, 48'd0, 1'b0); r_cnt = 3'd1; end
                 end else if (mac_hit_p[16] && mac_rem_p[16]) r_cnt = 3'd6;       // split horizon
@@ -379,7 +438,7 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     end
     // ---------------- activity bitmaps and learn FIFO (NIC side) ----------------
     reg  [4095:0] act_mac = 0;
-    reg  [511:0]  act_ip = 0;
+    reg  [511:0]  act_ip = 0, act_ip6 = 0;
     reg  [59:0]   lq [0:15];                      // {vid, mac}
     reg  [4:0]    lw = 0, lr = 0;
     reg  [59:0]   recent0 = 0, recent1 = 0, recent2 = 0, recent3 = 0;
@@ -390,15 +449,16 @@ module fwd #(parameter SIDE_N = 1, DLY = 28) (
     wire          src_ok = SIDE_N[0] && pv[16] && fwd_en && e_valid && !`C_CTL(c) && !c_smac[40] && (c_smac != gw_mac);
     wire [59:0]   lkey = {`C_VID0(c), c_smac};
     wire          learn = src_ok && (!s_hit_p[16] || s_rem_p[16]) && (lkey != recent0) && (lkey != recent1) && (lkey != recent2) && (lkey != recent3);
-    wire [31:0]   act_word = act_addr[7] ? act_ip[32 * act_addr[3:0] +: 32] : act_mac[32 * act_addr[6:0] +: 32];
+    wire [31:0]   act_word = !act_addr[7] ? act_mac[32 * act_addr[6:0] +: 32] : act_addr[4] ? act_ip6[32 * act_addr[3:0] +: 32] : act_ip[32 * act_addr[3:0] +: 32];
     always @(posedge clk) begin
         sync_cap <= {sync_cap[1:0], act_cap}; sync_pop <= {sync_pop[1:0], learn_pop};
         if (sync_cap[1] ^ sync_cap[2]) begin                      // capture + clear one word (a set in the same cycle wins)
             act_q <= act_word;
-            if (act_addr[7]) act_ip[32 * act_addr[3:0] +: 32] <= 32'd0; else act_mac[32 * act_addr[6:0] +: 32] <= 32'd0;
+            if (!act_addr[7]) act_mac[32 * act_addr[6:0] +: 32] <= 32'd0; else if (act_addr[4]) act_ip6[32 * act_addr[3:0] +: 32] <= 32'd0; else act_ip[32 * act_addr[3:0] +: 32] <= 32'd0;
         end
         if (src_ok && s_hit_p[16] && !s_rem_p[16]) act_mac[s_slot_p[16]] <= 1'b1;
         if (src_ok && i_hit_p[16] && `C_IP4(c)) act_ip[i_slot_p[16]] <= 1'b1;
+        if (src_ok && i6_hit_p[16] && `C_IP6(c)) act_ip6[i6_slot_p[16]] <= 1'b1;
         if (learn) begin
             if (lw - lr != 5'd16) begin lq[lw[3:0]] <= lkey; lw <= lw + 5'd1; end else c_ldrop <= c_ldrop + 8'd1;
             recent0 <= lkey; recent1 <= recent0; recent2 <= recent1; recent3 <= recent2;

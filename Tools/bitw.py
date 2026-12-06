@@ -10,7 +10,7 @@
   sudo tools/bitw.py --vni 10100 l2 100   |   --vni 20001 l3 1
   sudo tools/bitw.py --mac 100 00:00:00:00:00:a1 remote 0   |   --mac 100 02:00:00:00:01:10 local 100
   sudo tools/bitw.py --nh 1 local 200 02:00:00:00:02:20   |   --nh 2 remote 0 20001 00:11:22:33:44:dd   |   --nh 0 punt
-  sudo tools/bitw.py --route 1 192.168.82.20/32 1   |   --default 1 0
+  sudo tools/bitw.py --route 1 192.168.82.20/32 1   |   --default 1 0   |   --route 1 2001:db8:82::/64 1 (IPv6: lengths 32..64 step 4, 80, 96, 112, 120, 124, 127, 128; others are expanded)
   sudo tools/bitw.py --load topo.json         # everything above from one file (see evpn_test.sh)
   sudo tools/bitw.py --activity              # read + clear the activity bitmaps: local MACs / neighbour /32s seen as source on the NIC side
   sudo tools/bitw.py --learn                  # pop the learn FIFO: {vid, mac} of unknown (or moved) source MACs seen on the NIC side
@@ -34,7 +34,8 @@ REG = {"lctl": 0x00, "lstat": 0x10, "freq": 0x20, "am": 0x60, "bad": 0xA0, "blk"
 GLB = {"gwmaclo": 0xC0, "gwmachi": 0xD0, "ctl": 0xE0, "hin": 0xF0, "hdrop": 0x100, "hlvl": 0x110, "hout": 0x120,
        "myip": 0x130, "twaddr": 0x140, "twd0": 0x150, "twd1": 0x160, "twd2": 0x170, "twd3": 0x190, "twgo": 0x1A0,
        "actaddr": 0x1B0, "actctl": 0x1C0, "actq": 0x1D0, "learnhi": 0x1E0, "learnlo": 0x1F0}
-TBL = {"vlan": 0, "mac0": 1, "mac1": 2, "vni0": 3, "vni1": 4, "vtep": 5, "route": 6, "default": 7, "nh": 8}
+TBL = {"vlan": 0, "mac0": 1, "mac1": 2, "vni0": 3, "vni1": 4, "vtep": 5, "route": 6, "default": 7, "nh": 8, "rt6lo": 9, "rt6hi": 10, "default6": 11}
+L6 = [32, 36, 40, 44, 48, 52, 56, 60, 64, 80, 96, 112, 120, 124, 127, 128]      # IPv6 prefix lengths with a hash table (fwd.v L6)
 STATE = "/var/tmp/bitw_tables.json"
 NH_TYPES = {"punt": 0, "local": 1, "remote": 2, "drop": 3}
 
@@ -42,6 +43,10 @@ def mac2int(m): return int(m.replace(":", ""), 16)
 def int2mac(v): return ":".join(f"{(v >> (8 * k)) & 255:02x}" for k in range(5, -1, -1))
 def ip2int(a): return int(ipaddress.IPv4Address(a))
 def crc(key, nbytes): return zlib.crc32(key.to_bytes(nbytes, "little"))
+def key6(ln, vrf, pfx):
+    """fwd.v key6: the 128-bit prefix folded to 48 bits, {len, vrf, fold}"""
+    f = (pfx >> 64) ^ (pfx & (1 << 64) - 1); fold = (f & (1 << 48) - 1) ^ ((f >> 48) << 32)
+    return ln << 56 | (vrf & 255) << 48 | fold
 
 class Tables:
     """Programs the lookup tables (the FPGA has no read-back; a JSON state file remembers what is where)."""
@@ -49,7 +54,7 @@ class Tables:
         self.b = b
         try: self.st = json.load(open(STATE))
         except Exception: self.st = {}
-        for k in ("vlan", "mac", "vni", "vtep", "route", "default", "nh"): self.st.setdefault(k, {})
+        for k in ("vlan", "mac", "vni", "vtep", "route", "default", "nh", "route6", "default6"): self.st.setdefault(k, {})
     def save(self): json.dump(self.st, open(STATE, "w"), indent=1)
     def write(self, table, index, data):
         b = self.b
@@ -57,9 +62,9 @@ class Tables:
         b.wr(GLB["twaddr"], (table << 28) | (index & 0xFFFF))
         b.wr(GLB["twgo"], b.rd(GLB["twgo"]) ^ 1)
     def clear(self):
-        for tb, n in ((0, 4096), (1, 2048), (2, 2048), (3, 512), (4, 512), (5, 256), (6, 25 * 512), (7, 256), (8, 4096)):
+        for tb, n in ((0, 4096), (1, 2048), (2, 2048), (3, 512), (4, 512), (5, 256), (6, 25 * 512), (7, 256), (8, 4096), (9, 1), (10, 16 * 512), (11, 256)):
             for i in range(n): self.write(tb, i, 0)
-        self.st = {k: {} for k in ("vlan", "mac", "vni", "vtep", "route", "default", "nh")}; self.save()
+        self.st = {k: {} for k in ("vlan", "mac", "vni", "vtep", "route", "default", "nh", "route6", "default6")}; self.save()
     # ---- entries ----
     def vlan(self, vid, valid=1, l3=0, punt=0, vrf=0, l2vni=0, svi="0.0.0.0", flood=None):
         fv = 1 if flood is not None else 0; fidx = flood or 0
@@ -102,6 +107,7 @@ class Tables:
         else: self.st["vtep"][str(idx)] = dict(ip=ip, mac=mac)
         self.save()
     def route(self, vrf, prefix, nh=0, delete=False):
+        if ":" in prefix: return self.route6(vrf, prefix, nh, delete)
         net = ipaddress.IPv4Network(prefix, strict=False); ln = net.prefixlen; keyname = f"{vrf}/{net}"
         if ln == 0: return self.default(vrf, nh, delete)
         if ln < 8: raise SystemExit("prefix lengths 8..32 (or 0 = default) are supported")
@@ -115,6 +121,32 @@ class Tables:
         e = int(net.network_address) | (vrf & 255) << 32 | ln << 40 | 1 << 48 | (nh & 0xFFF) << 52
         self.write(TBL["route"], (ln - 8) << 9 | idx, e)
         self.st["route"][keyname] = dict(slot=(ln - 8) << 9 | idx, nh=nh); self.save()
+    def route6(self, vrf, prefix, nh=0, delete=False):
+        """IPv6 route; a prefix length without a table is expanded into the next supported length (at most 256 entries)"""
+        net = ipaddress.IPv6Network(prefix, strict=False); ln = net.prefixlen; keyname = f"{vrf}/{net}"
+        if ln == 0: return self.default6(vrf, nh, delete)
+        tl = next((l for l in L6 if l >= ln), None)
+        if tl is None or tl - ln > 8: raise SystemExit(f"IPv6 prefix length {ln}: no table and too many entries to expand")
+        if delete:
+            ent = self.st["route6"].pop(keyname, None)
+            if ent:
+                for slot in ent["slots"]: self.write(TBL["rt6lo"], 0, 0); self.write(TBL["rt6hi"], slot, 0)
+                self.save()
+            return
+        slots = []
+        for sub in net.subnets(new_prefix=tl):
+            idx = crc(key6(tl, vrf, int(sub.network_address)), 8) & 511; slot = L6.index(tl) << 9 | idx
+            occ = {sl: k for k, v in self.st["route6"].items() for sl in v["slots"]}
+            if occ.get(slot, keyname) != keyname: raise SystemExit(f"IPv6 route slot collision: {keyname} vs {occ[slot]}")
+            self.write(TBL["rt6lo"], 0, int(sub.network_address))
+            self.write(TBL["rt6hi"], slot, (vrf & 255) | tl << 8 | 1 << 16 | (nh & 0xFFF) << 20)
+            slots.append(slot)
+        self.st["route6"][keyname] = dict(slots=slots, nh=nh); self.save()
+    def default6(self, vrf, nh=0, delete=False):
+        self.write(TBL["default6"], vrf, 0 if delete else (1 | (nh & 0xFFF) << 4))
+        if delete: self.st["default6"].pop(str(vrf), None)
+        else: self.st["default6"][str(vrf)] = dict(nh=nh)
+        self.save()
     def default(self, vrf, nh=0, delete=False):
         self.write(TBL["default"], vrf, 0 if delete else (1 | (nh & 0xFFF) << 4))
         if delete: self.st["default"].pop(str(vrf), None)
@@ -130,12 +162,13 @@ class Tables:
     def activity(self):
         """capture and clear both activity bitmaps; returns (local MAC keys 'bd/mac', /32 route keys 'vrf/ip/32') seen as source"""
         b = self.b; bits = {}
-        for w in range(144):
+        for w in range(160):
             b.wr(GLB["actaddr"], w); b.wr(GLB["actctl"], b.rd(GLB["actctl"]) ^ 1); b.rd(GLB["actctl"])   # the read orders the toggle before the next read
             v = b.rd(GLB["actq"])
             if v: bits[w] = v
         macs = [k for k, e in self.st["mac"].items() if e.get("remote") is None and bits.get((e["slot"][0] * 2048 + e["slot"][1]) >> 5, 0) >> ((e["slot"][0] * 2048 + e["slot"][1]) & 31) & 1]
         rts = [k for k, e in self.st["route"].items() if e["slot"] >> 9 == 24 and bits.get(128 + ((e["slot"] & 511) >> 5), 0) >> (e["slot"] & 31) & 1]
+        rts += [k for k, e in self.st["route6"].items() if e["slots"][0] >> 9 == 15 and bits.get(144 + ((e["slots"][0] & 511) >> 5), 0) >> (e["slots"][0] & 31) & 1]
         return macs, rts
     def learn(self, limit=64):
         """pop the learn FIFO; returns [(vid, mac)]"""
@@ -204,7 +237,7 @@ def main():
     ap.add_argument("--mac", nargs="+", metavar="X", help="BD MAC local VID | BD MAC remote VTEPIDX"); ap.add_argument("--mac-del", nargs=2, metavar=("BD", "MAC"))
     ap.add_argument("--vni", nargs=3, metavar=("VNI", "l2|l3", "VID|VRF")); ap.add_argument("--vni-del", type=int, metavar="VNI")
     ap.add_argument("--vtep", nargs=3, metavar=("IDX", "IP", "MAC"))
-    ap.add_argument("--route", nargs=3, metavar=("VRF", "PREFIX/LEN", "NH")); ap.add_argument("--route-del", nargs=2, metavar=("VRF", "PREFIX/LEN")); ap.add_argument("--default", nargs=2, metavar=("VRF", "NH"))
+    ap.add_argument("--route", nargs=3, metavar=("VRF", "PREFIX/LEN", "NH")); ap.add_argument("--route-del", nargs=2, metavar=("VRF", "PREFIX/LEN")); ap.add_argument("--default", nargs=2, metavar=("VRF", "NH")); ap.add_argument("--default6", nargs=2, metavar=("VRF", "NH"))
     ap.add_argument("--nh", nargs="+", metavar="X", help="IDX punt | IDX drop | IDX local VID DMAC | IDX remote VTEPIDX VNI DMAC")
     ap.add_argument("--load", metavar="FILE", help="JSON topology file")
     ap.add_argument("--activity", action="store_true", help="capture + clear the activity bitmaps (local MACs, neighbour /32 routes)"); ap.add_argument("--learn", action="store_true", help="pop the learn FIFO")
@@ -248,6 +281,7 @@ def main():
     if a.route: tb.route(int(a.route[0], 0), a.route[1], int(a.route[2], 0)); did_tables = True
     if a.route_del: tb.route(int(a.route_del[0], 0), a.route_del[1], delete=True); did_tables = True
     if a.default: tb.default(int(a.default[0], 0), int(a.default[1], 0)); did_tables = True
+    if a.default6: tb.default6(int(a.default6[0], 0), int(a.default6[1], 0)); did_tables = True
     if a.activity: m, r = tb.activity(); print(f"active MACs: {m}\nactive /32 routes: {r}"); did_tables = True
     if a.learn: print(f"learned: {tb.learn()}"); did_tables = True
     if a.tables: print(json.dumps(tb.st, indent=1)); return

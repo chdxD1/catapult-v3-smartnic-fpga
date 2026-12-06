@@ -34,6 +34,13 @@ module tb_fwd;
     task set_route; input [7:0] vrf; input [31:0] pfx; input [7:0] len; input [11:0] nh; reg [31:0] h;
         begin h = crc32_8b({16'd0, len, vrf, pfx}); tw(6, {2'd0, len - 8'd8, h[8:0]}, {64'd0, nh, 3'd0, 1'b1, len, vrf, pfx}); end endtask
     task set_def; input [7:0] vrf; input [11:0] nh; tw(7, vrf, {112'd0, nh, 3'd0, 1'b1}); endtask
+    localparam [127:0] L6 = {8'd128, 8'd127, 8'd124, 8'd120, 8'd112, 8'd96, 8'd80, 8'd64, 8'd60, 8'd56, 8'd52, 8'd48, 8'd44, 8'd40, 8'd36, 8'd32};
+    function [63:0] key6; input [7:0] len; input [7:0] vrf; input [127:0] p; reg [63:0] f; begin f = p[127:64] ^ p[63:0]; key6 = {len, vrf, f[47:0] ^ {f[63:48], 32'd0}}; end endfunction
+    task set_route6; input [7:0] vrf; input [127:0] pfx; input [7:0] len; input [11:0] nh; reg [31:0] h; integer g, gi;
+        begin gi = -1; for (g = 0; g < 16; g = g + 1) if (L6[8*g +: 8] == len) gi = g;
+              if (gi < 0) begin $display("unsupported v6 length %0d", len); $finish; end
+              h = crc32_8b(key6(len, vrf, pfx)); tw(9, 0, pfx); tw(10, {2'd0, gi[4:0], h[8:0]}, {96'd0, nh, 3'd0, 1'b1, len, vrf}); end endtask
+    task set_def6; input [7:0] vrf; input [11:0] nh; tw(11, vrf, {112'd0, nh, 3'd0, 1'b1}); endtask
     task set_nh; input [11:0] idx; input [1:0] typ; input [11:0] vid; input [47:0] dmac; input [7:0] vtep; input [23:0] vni; tw(8, idx, {32'd0, vni, vtep, dmac, vid, 2'd0, typ}); endtask
     // frames
     reg [7:0] fb [0:255]; integer flen;
@@ -49,6 +56,13 @@ module tb_fwd;
         fb[flen+12] = 8'hC0; fb[flen+13] = 8'hA8; fb[flen+14] = 8'h51; fb[flen+15] = 8'h0A;
         for (i = 0; i < 4; i = i + 1) fb[flen+16+i] = dst[8*(3-i) +: 8];
         flen = flen + 20;
+    end endtask
+    task ip6; input [127:0] dst; input [7:0] hop; input [7:0] nxt; input [15:0] plen; integer i; begin
+        for (i = 0; i < 40; i = i + 1) fb[flen+i] = 0;
+        fb[flen] = 8'h60; fb[flen+4] = plen >> 8; fb[flen+5] = plen & 255; fb[flen+6] = nxt; fb[flen+7] = hop;
+        fb[flen+8] = 8'h20; fb[flen+9] = 8'h01; fb[flen+10] = 8'h0D; fb[flen+11] = 8'hB8; fb[flen+12] = 8'h00; fb[flen+13] = 8'h81; fb[flen+23] = 8'h10;   // src 2001:db8:81::10
+        for (i = 0; i < 16; i = i + 1) fb[flen+24+i] = dst[8*(15-i) +: 8];
+        flen = flen + 40;
     end endtask
     task pad; input integer total; begin while (flen < total) begin fb[flen] = flen; flen = flen + 1; end end endtask
     task vxlan; input [31:0] odst; input [15:0] dport; input [23:0] vni; input [47:0] idst; input [15:0] iet; integer i; begin
@@ -103,6 +117,9 @@ module tb_fwd;
         set_route(1, 32'hC0A85200, 24, 1); set_route(1, 32'h0A000000, 8, 2); set_route(1, 32'h0A010000, 16, 3); set_def(1, 0);
         set_route(1, 32'hC0A8510A, 32, 1);   // the neighbour /32 of the test frames' source IP (activity)
         set_vni(24'd10100, 0, 100, 0); set_vni(24'd20001, 1, 0, 1);
+        set_route6(1, 128'h20010DB8_00820000_00000000_00000000, 64, 1); set_route6(1, 128'h20010DB8_00050000_00000000_00000000, 48, 2);
+        set_route6(1, 128'h20010DB8_00070000_00000000_00000000, 48, 3); set_route6(1, 128'h20010DB8_00810000_00000000_00000001, 128, 0);
+        set_route6(1, 128'h20010DB8_00810000_00000000_00000010, 128, 1); set_def6(1, 0);
         repeat (4) @(negedge clk);
         // ---- N side (the Q instance sees the same frames but its expectations are queued separately: side bit) ----
         eth(MA1, MB1, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40);           send(1, 1, 0, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), NONE);   // 0 L2 remote
@@ -122,6 +139,14 @@ module tb_fwd;
         eth(MA1, MB1, 300, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40);           send(1, 0, 0, NONE, NONE);                                       // 13 no VLAN
         eth(MA1, 48'h0000000000E5, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 1, 0, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), NONE); // 13a unknown source -> learn
         eth(MA1, 48'h0000000000E5, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 1, 0, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), NONE); // 13b same again -> filtered
+        // ---- IPv6 on the N side ----
+        eth(GW, MB1, 100, 16'h86DD); ip6(128'h20010DB8_00820000_00000000_00000005, 64, 6, 40); send(1, 0, 1, NONE, D(7, 200, 0, 0, MC2, 0, 0, 0));  // 13c v6 route local (/64)
+        eth(GW, MB1, 100, 16'h86DD); ip6(128'h20010DB8_00050000_00000000_00000005, 64, 6, 40); send(1, 1, 0, D(8, 0, 0, 24'd20001, MDD, VTIP, VTM, 0), NONE); // 13d v6 into the L3VNI (/48)
+        eth(GW, MB1, 100, 16'h86DD); ip6(128'h20010DB8_00070000_00000000_00000005, 64, 6, 40); send(1, 0, 0, NONE, NONE);                            // 13e v6 route drop
+        eth(GW, MB1, 100, 16'h86DD); ip6(128'h20010DB8_00810000_00000000_00000001, 64, 6, 40); send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));   // 13f v6 to the SVI (/128 punt route)
+        eth(GW, MB1, 100, 16'h86DD); ip6(128'hFE800000_00000000_00000000_00000001, 64, 6, 40); send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));   // 13g v6 link-local -> punt
+        eth(GW, MB1, 100, 16'h86DD); ip6(128'h20010DB8_00990000_00000000_00000001, 64, 6, 40); send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));   // 13h v6 default -> punt
+        eth(GW, MB1, 100, 16'h86DD); ip6(128'h20010DB8_00820000_00000000_00000005, 1, 6, 40);  send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));   // 13i hop limit 1
         // ---- Q side ----
         vxlan(MYIP, 4789, 24'd10100, MB1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40); send(0, 1, 0, D(6, 100, 0, 0, 0, 0, 0, 0), NONE);          // 14 decap to vlan
         vxlan(MYIP, 4789, 24'd10100, MA1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40); send(0, 0, 0, NONE, NONE);                                 // 15 split horizon
@@ -133,6 +158,10 @@ module tb_fwd;
         eth(48'hFFFFFFFFFFFF, VTM, 0, 16'h0806); pad(64);                          send(0, 1, 0, D(3, 4000, 0, 0, 0, 0, 0, 0), NONE);         // 21 ARP underlay
         vxlan(32'hC0A85A09, 4789, 24'd10100, MB1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40); send(0, 1, 0, D(3, 4000, 0, 0, 0, 0, 0, 0), NONE); // 22 other VTEP
         vxlan(MYIP, 4789, 24'd10100, 48'hFFFFFFFFFFFF, 16'h0806); pad(100);       send(0, 1, 0, D(6, 100, 0, 0, 0, 0, 0, 0), NONE);           // 23 bcast from fabric
+        vxlan(MYIP, 4789, 24'd20001, GW, 16'h86DD); ip6(128'h20010DB8_00820000_00000000_00000007, 64, 6, 40); send(0, 1, 0, D(7, 200, 0, 0, MC2, 0, 0, 1), NONE); // 23a L3VNI v6 local
+        vxlan(MYIP, 4789, 24'd20001, GW, 16'h86DD); ip6(128'h20010DB8_00050000_00000000_00000005, 64, 6, 40); send(0, 1, 0, D(3, 4000, 0, 0, 0, 0, 0, 0), NONE);  // 23b L3VNI v6 remote -> raw punt
+        vxlan(MYIP, 4789, 24'd10100, GW, 16'h86DD); ip6(128'h20010DB8_00820000_00000000_00000005, 64, 6, 40); send(0, 1, 0, D(7, 200, 0, 0, MC2, 0, 0, 1), NONE); // 23c L2VNI inner v6 to gw -> route
+        vxlan(MYIP, 4789, 24'd10100, GW, 16'h86DD); ip6(128'h20010DB8_00810000_00000000_00000001, 64, 6, 40); send(0, 1, 0, D(9, 100, 0, 0, 0, 0, 0, 0), NONE);   // 23d L2VNI inner v6 to the SVI -> act 9 punt
         repeat (60) @(negedge clk);
         fwd_en = 0; eth(MA1, MB1, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 1, 0, D(0, 0, 0, 0, 0, 0, 0, 0), NONE); send(0, 1, 0, D(0, 0, 0, 0, 0, 0, 0, 0), NONE);
         repeat (60) @(negedge clk);
@@ -147,6 +176,9 @@ module tb_fwd;
             h = crc32_8b({16'd0, 8'd32, 8'd1, 32'hC0A8510A}); islot = h[8:0];
             act_addr = 8'd128 | islot[8:5]; @(negedge clk); act_cap = ~act_cap; repeat (6) @(negedge clk);
             if (act_q !== (32'd1 << islot[4:0])) begin nerr = nerr + 1; $display("IP activity word %h exp bit %0d", act_q, islot[4:0]); end
+            h = crc32_8b(key6(8'd128, 8'd1, 128'h20010DB8_00810000_00000000_00000010)); islot = h[8:0];
+            act_addr = 8'd144 | islot[8:5]; @(negedge clk); act_cap = ~act_cap; repeat (6) @(negedge clk);
+            if (act_q !== (32'd1 << islot[4:0])) begin nerr = nerr + 1; $display("IPv6 activity word %h exp bit %0d", act_q, islot[4:0]); end
             if (learn_q !== {1'b1, 3'd0, 12'd100, MA1}) begin nerr = nerr + 1; $display("learn 1: %h", learn_q); end
             learn_pop = ~learn_pop; repeat (6) @(negedge clk);
             if (learn_q !== {1'b1, 3'd0, 12'd100, 48'h0000000000E5}) begin nerr = nerr + 1; $display("learn 2: %h", learn_q); end
@@ -156,7 +188,7 @@ module tb_fwd;
         end
         $display("checked %0d errors %0d | N: punt %0d inject %0d flood %0d l2 %0d l3 %0d drop %0d dcp %0d miss %0d under %0d", nchk, nerr, cn[0], cn[1], cn[2], cn[3], cn[4], cn[5], cn[6], cn[7], cn[8] >> 16);
         $display("Q: punt %0d inject %0d flood %0d l2 %0d l3 %0d drop %0d dcp %0d miss %0d under %0d", cq[0], cq[1], cq[2], cq[3], cq[4], cq[5], cq[6], cq[7], cq[8] >> 16);
-        if (nerr == 0 && nchk == 28) $display("PASS"); else $display("FAIL");
+        if (nerr == 0 && nchk == 39) $display("PASS"); else $display("FAIL");
         $finish;
     end
 endmodule
