@@ -14,7 +14,8 @@ way; this daemon watches netlink and mirrors the result into the card:
   route in the VRF table via gateway G dev brY (L3VNI)      -> route -> next hop remote (VTEP of RMAC, L3VNI, RMAC)
   route in the VRF table via gateway G dev brX (SVI)        -> route -> next hop local (V, MAC of G) / remote via L2VNI
   neighbour G on brX (ARP / ND)                             -> route G/32 or G/128 -> next hop local (V, MAC)
-  IPv6: the same (16 prefix-length tables, others expanded); local routes (SVI addresses) -> punt
+  IPv6: the same (16 prefix-length tables, others expanded); local routes (SVI addresses, link-local included) -> next
+    hop "self" (punted like any local address; the card answers neighbour solicitations for them, ARP for the SVI IPv4)
   connected / unresolved / anything else                    -> punt;  blackhole -> drop
   VTEP IP                                                   -> VTEP entry (IP, MAC of the underlay next hop)
   FDB entries 00:00:00:00:00:00 dev vxlanN dst IP (type-3)  -> flood list of VLAN V (hardware ingress replication of BUM)
@@ -119,7 +120,7 @@ class Kernel:
             if tbl not in self.vrf_idx or r["type"] not in ((RTN_UNICAST, RTN_LOCAL, RTN_BLACKHOLE) if v6 else (RTN_UNICAST, RTN_BLACKHOLE)): continue
             dst = r.get_attr("RTA_DST") or ("::" if v6 else "0.0.0.0")
             net = ipaddress.ip_network(f"{dst}/{r['dst_len']}", strict=False)
-            if v6 and (net.is_link_local or net.is_multicast): continue
+            if v6 and (net.is_multicast or (net.is_link_local and r["type"] != RTN_LOCAL)): continue   # the SVI's link-local /128 is kept (self)
             hops = [(r.get_attr("RTA_GATEWAY"), r.get_attr("RTA_OIF"))]
             mp = r.get_attr("RTA_MULTIPATH")
             if mp: hops = [(h.get_attr("RTA_GATEWAY"), h["oif"]) for h in mp]
@@ -190,7 +191,7 @@ class Mirror:
         for vrf, net, hops, typ in k.routes:
             v6 = net.version == 6
             if (not v6 and 0 < net.prefixlen < 8) or (v6 and 0 < net.prefixlen < 24): k.warn.append(f"vrf {vrf} {net}: prefix length unsupported, skipped"); continue
-            idx = 3 if typ == RTN_BLACKHOLE else 0 if typ == RTN_LOCAL else None
+            idx = "drop" if typ == RTN_BLACKHOLE else nh("self") if typ == RTN_LOCAL else None   # a sentinel, never a real index
             if idx is None:
                 for gw, oif in hops:
                     r = resolve(vrf, gw, oif)
@@ -198,7 +199,7 @@ class Mirror:
                 if idx is None:
                     idx = 0
                     if self.verbose: k.warn.append(f"vrf {vrf} {net}: next hop unresolved -> punt")
-            if idx == 3: idx = nh("drop")
+            if idx == "drop": idx = nh("drop")
             if net.prefixlen == 0: want["default6" if v6 else "default"][str(vrf)] = dict(nh=idx)
             else: want["route6" if v6 else "route"][f"{vrf}/{net}"] = dict(nh=idx)
         for (oif, ip), (dmac, st) in k.neigh.items():
@@ -265,6 +266,8 @@ def main():
     ap.add_argument("--interval", type=float, default=10.0, help="periodic resync (s)"); ap.add_argument("-v", action="store_true", dest="verbose")
     ap.add_argument("--refresh", type=float, default=30.0, help="activity poll: refresh kernel FDB entries / neighbours seen by the card (s, 0 = off)")
     ap.add_argument("--learn-poll", type=float, default=0.5, dest="lpoll", help="learn FIFO poll interval (s, 0 = off)")
+    ap.add_argument("--resp", type=int, choices=(0, 1), default=1, help="ARP/ND responder for the anycast gateway in the card (default on)")
+    ap.add_argument("--punt-limit", type=int, default=50000, dest="plim", metavar="PPS", help="punt rate limit per side, frames/s (0 = off)")
     a = ap.parse_args()
     b = bitw.t.Bar0(bitw.t.find_device())
     if b.rd(0x40) != bitw.SYSID: sys.exit(f"sysid 0x{b.rd(0x40):08x}: not the bitw bitstream")
@@ -279,7 +282,7 @@ def main():
         k = Kernel(ipr, a.myip, a.ctlvid, a.verbose)
         if first:
             if not a.dry:
-                tb.load({"gw_mac": k.gw_mac, "my_ip": k.my_ip, "ctl": [k.ctl_vid, 0], "punt": 1, "fwd": 1}, b)
+                tb.load({"gw_mac": k.gw_mac, "my_ip": k.my_ip, "ctl": [k.ctl_vid, 0], "punt": 1, "fwd": 1, "resp": a.resp, "punt_limit": a.plim}, b)
             log(f"gateway MAC {k.gw_mac}  VTEP IP {k.my_ip}  control VLAN {k.ctl_vid} on {k.name[k.ctl]}  VRFs {k.vrf_idx}  "
                 f"L2 BDs {[(k.name[b], d['vid'], d['vni']) for b, d in k.l2.items()]}  L3VNIs {[(k.name[b], d['vni'], d['vrf']) for b, d in k.l3.items()]}")
             first = False

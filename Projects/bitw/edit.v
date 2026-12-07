@@ -8,6 +8,8 @@
 //   6 VXLAN decap + push tag vid                 9 VXLAN decap + push control tag + tag vid (punt of a decapsulated frame)
 //   7 route to a local VLAN: dst MAC := dmac, src MAC := rt_mac, TTL/hop limit - 1, IPv4 checksum fixed, tag vid (0 = none)
 //   8 route into an L3VNI: same rewrite, no tag, then VXLAN encap (vni, rip, rmac)
+//   10 answer the ARP request / neighbour solicitation in the frame: ARP reply (sender rt_mac / requested IP) or neighbour
+//      advertisement (from the target, R+S+O, target link-layer option) to the requester; nothing of the input is kept
 // dcp: the input frame is VXLAN-encapsulated (inner Ethernet at 50, inner IP header at 64) - for actions 7 and 8.
 // Descriptor (valid with the sop word): {len, dcp, rmac, rip, dmac, vni, pcp, vid, act}.
 module frame_edit (
@@ -71,7 +73,7 @@ module frame_edit (
     wire signed [17:0] w_lo = b_lo >>> 5;
     wire               need_in = (b_lo + 18'sd31 >= 0);
     wire               have_in = !need_in || in_done || ($signed({2'b0, in_cnt}) > w_hi);
-    wire   want_more = active && !in_done && ((act == 4'd1) || (in_lt && (a_ready || in_cnt < 16'd4)));
+    wire   want_more = active && !in_done && ((act == 4'd1 || act == 4'd10) || (in_lt && (a_ready || in_cnt < 16'd4)));   // drop / answer: sink the input
     assign irdy = !active ? 1'b1 : want_more;
     function [31:0] mask_at; input [15:0] pos; input [7:0] al; integer j; begin for (j = 0; j < 32; j = j + 1) mask_at[j] = (pos + j < {8'd0, al}); end endfunction
     // ---------------- window selection ----------------
@@ -95,16 +97,20 @@ module frame_edit (
     wire         is_v6  = (etype == 16'hDD86);
     wire [319:0] iph_in = H[8*l3_off +: 320];
     wire [7:0]   iplen = is_v6 ? 8'd40 : 8'd20;
-    wire [2:0]   need_words = (act <= 4'd5) ? 3'd1 : (act == 4'd6 || act == 4'd9) ? 3'd2 : dcp ? (is_v6 ? 3'd4 : 3'd3) : 3'd2;
+    wire [2:0]   need_words = (act <= 4'd5) ? 3'd1 : (act == 4'd6 || act == 4'd9) ? 3'd2 : (act == 4'd10) ? (is_v6 ? 3'd3 : 3'd2) : dcp ? (is_v6 ? 3'd4 : 3'd3) : 3'd2;
     wire         head_words_in = in_done || (in_cnt >= {13'd0, need_words});
     // H1
-    reg          h1 = 1'b0, h2 = 1'b0, h3 = 1'b0;
+    reg          h1 = 1'b0, h2 = 1'b0, h2b = 1'b0, h3 = 1'b0;
     reg          tag0_r = 0, v6_r = 0; reg [7:0] l3_r = 0, iplen_r = 0; reg [15:0] etype_r = 0; reg [319:0] iph_r = 0;
+    reg  [127:0] ns_tgt_r = 0;                       // ICMPv6 target of a neighbour solicitation (IP header + 48)
     reg  [15:0]  inner_len_r = 0;
     reg  [95:0]  eth_r = 0, inner_macs_r = 0;
     wire [15:0]  inner_len = (act == 4'd5) ? in_len - (tag0 ? 16'd4 : 16'd0) : in_len - {8'd0, l3_off} + 16'd14;
-    // H2
+    // H2 (+ H2b for the neighbour advertisement checksum: partial sums, then their total, folded in H3)
     reg  [15:0]  ip_len_r = 0, udp_len_r = 0; reg [19:0] csum1_r = 0; reg [16:0] ck1_r = 0; reg [319:0] iph_out_r = 0;
+    reg  [19:0]  s_tgt_r = 0, s_src_r = 0; reg [20:0] tot_r = 0;
+    function [19:0] sum8w; input [127:0] f; integer i; begin sum8w = 20'd0; for (i = 0; i < 8; i = i + 1) sum8w = sum8w + {f[16*i +: 8], f[16*i+8 +: 8]}; end endfunction
+    wire [19:0]  s_mc = rt_mac[47:32] + rt_mac[31:16] + rt_mac[15:0] + 20'h16A5B;     // option MAC + constants: 0x0020 len, 0x003A next, 0x8800 type, 0xE000 flags, 0x0201 option
     // H3 wires
     wire [16:0]  csum2 = csum1_r[15:0] + csum1_r[19:16];
     wire [15:0]  csum  = ~(csum2[15:0] + csum2[16]);
@@ -115,8 +121,15 @@ module frame_edit (
                         csum[7:0], csum[15:8], 8'h11, 8'd64, 8'h00, 8'h40, 8'h00, 8'h00, ip_len_r[7:0], ip_len_r[15:8], 8'h00, 8'h45,
                         8'h00, 8'h08, my_mac[7:0], my_mac[15:8], my_mac[23:16], my_mac[31:24], my_mac[39:32], my_mac[47:40],
                         rmac[7:0], rmac[15:8], rmac[23:16], rmac[31:24], rmac[39:32], rmac[47:40]};
-    wire [95:0]  rt_macs = {rt_mac[7:0], rt_mac[15:8], rt_mac[23:16], rt_mac[31:24], rt_mac[39:32], rt_mac[47:40],
-                            dmac[7:0], dmac[15:8], dmac[23:16], dmac[31:24], dmac[39:32], dmac[47:40]};
+    wire [47:0]  rt_mac_w = {rt_mac[7:0], rt_mac[15:8], rt_mac[23:16], rt_mac[31:24], rt_mac[39:32], rt_mac[47:40]};
+    wire [95:0]  rt_macs = {rt_mac_w, dmac[7:0], dmac[15:8], dmac[23:16], dmac[31:24], dmac[39:32], dmac[47:40]};
+    // ARP reply / neighbour advertisement to the requester (its source MAC), from rt_mac
+    wire [95:0]  rp_macs = {rt_mac_w, eth_r[95:48]};
+    wire [223:0] arp_body = {iph_r[8*14 +: 32], iph_r[8*8 +: 48], iph_r[8*24 +: 32], rt_mac_w, 8'h02, 8'h00, 8'h04, 8'h06, 8'h00, 8'h08, 8'h01, 8'h00};   // tpa=spa tha=sha spa=tpa sha=rt_mac, reply
+    wire [16:0]  naf = {1'b0, tot_r[15:0]} + {12'd0, tot_r[20:16]};
+    wire [15:0]  na_csum = ~(naf[15:0] + {15'd0, naf[16]});
+    wire [575:0] na_body = {rt_mac_w, 8'h01, 8'h02, ns_tgt_r, 8'h00, 8'h00, 8'h00, 8'hE0, na_csum[7:0], na_csum[15:8], 8'h00, 8'h88,              // ICMPv6 NA, R+S+O, option 2
+                            iph_r[8*8 +: 128], ns_tgt_r, 8'hFF, 8'h3A, 8'h20, 8'h00, 8'h00, 8'h00, 8'h00, 8'h60};                                   // IPv6: dst = solicitor, src = target, hop limit 255
     wire         l3_tagged = (vid != 12'd0);
     wire [15:0]  ck_out = ck1_r[15:0] + ck1_r[16];
     reg  [319:0] iph_fin;                            // routed IP header with the IPv4 checksum patched
@@ -137,11 +150,20 @@ module frame_edit (
                 n_k = l3_r + iplen_r;
             end
             4'd8: begin n_A = {192'd0, iph_fin, etype_r, rt_macs, vxh}; n_alen = 8'd64 + iplen_r; n_k = l3_r + iplen_r; end
+            4'd10: begin
+                if (v6_r) begin
+                    if (tag0_r) begin n_A = {304'd0, na_body, 8'hDD, 8'h86, tag, rp_macs}; n_alen = 8'd90; end
+                    else        begin n_A = {336'd0, na_body, 8'hDD, 8'h86, rp_macs};      n_alen = 8'd86; end
+                end else begin
+                    if (tag0_r) begin n_A = {656'd0, arp_body, 8'h06, 8'h08, tag, rp_macs}; n_alen = 8'd46; end
+                    else        begin n_A = {688'd0, arp_body, 8'h06, 8'h08, rp_macs};      n_alen = 8'd42; end
+                end
+            end
             default: ;
         endcase
     end
-    wire [16:0]  n_out_len = {9'd0, n_alen} + {1'b0, in_len} - {9'd0, n_k};
-    wire signed [17:0] n_b_lo = $signed({10'd0, n_k}) - $signed({10'd0, n_alen});
+    wire [16:0]  n_out_len = (act == 4'd10) ? {9'd0, n_alen} : {9'd0, n_alen} + {1'b0, in_len} - {9'd0, n_k};   // the answer is A alone
+    wire signed [17:0] n_b_lo = (act == 4'd10) ? -18'sd4096 : $signed({10'd0, n_k}) - $signed({10'd0, n_alen});    // no input byte is ever needed
     wire signed [17:0] b_lo_n = b_lo + 18'sd32;
     // ---------------- control ----------------
     wire emit = active && a_ready && have_in && (!is_last || in_done) && (act != 4'd1);
@@ -167,13 +189,14 @@ module frame_edit (
             end
         end
         // head build pipeline: H1 (field extraction) -> H2 (sums) -> H3 (assembly)
-        h1 <= active && !a_ready && !h1 && !h2 && !h3 && head_words_in && (act != 4'd1);
+        h1 <= active && !a_ready && !h1 && !h2 && !h2b && !h3 && head_words_in && (act != 4'd1);
         if (h1 && !start) begin
             tag0_r <= tag0; v6_r <= is_v6; l3_r <= l3_off; iplen_r <= iplen; etype_r <= etype; iph_r <= iph_in; inner_len_r <= inner_len;
-            eth_r <= buf0[95:0]; inner_macs_r <= H[8*50 +: 96];
+            eth_r <= buf0[95:0]; inner_macs_r <= H[8*50 +: 96]; ns_tgt_r <= H[8*(l3_off + 8'd48) +: 128];
         end
         h2 <= h1 && active && !a_ready && !start;
         if (h2 && !start) begin
+            s_tgt_r <= sum8w(ns_tgt_r); s_src_r <= sum8w(iph_r[8*8 +: 128]);
             ip_len_r <= inner_len_r + 16'd36; udp_len_r <= inner_len_r + 16'd16;
             csum1_r <= 20'h4500 + (inner_len_r + 16'd36) + 20'h4000 + 20'h4011 + my_ip[31:16] + my_ip[15:0] + rip[31:16] + rip[15:0];
             ck1_r <= {iph_r[8*10 +: 8], iph_r[8*11 +: 8]} + 17'h0100;
@@ -181,7 +204,9 @@ module frame_edit (
             if (v6_r) iph_out_r[8*7 +: 8] <= iph_r[8*7 +: 8] - 8'd1;
             else iph_out_r[8*8 +: 8] <= iph_r[8*8 +: 8] - 8'd1;
         end
-        h3 <= h2 && active && !a_ready && !start;
+        h2b <= h2 && active && !a_ready && !start;
+        if (h2b && !start) tot_r <= {s_tgt_r, 1'b0} + {1'b0, s_src_r} + {1'b0, s_mc};              // the target is in the pseudo header and the body
+        h3 <= h2b && active && !a_ready && !start;
         if (h3 && !start) begin
             A <= n_A; alen <= n_alen; kskip <= n_k; a_ready <= 1'b1;
             out_len <= n_out_len[15:0]; b_lo <= n_b_lo; w_hi <= (n_b_lo + 18'sd31) >>> 5;
@@ -199,7 +224,7 @@ module frame_edit (
             end
         end
         if (active && act == 4'd1 && in_done) active <= 1'b0;
-        if (start) begin h1 <= 1'b0; h2 <= 1'b0; h3 <= 1'b0; end
+        if (start) begin h1 <= 1'b0; h2 <= 1'b0; h2b <= 1'b0; h3 <= 1'b0; end
         if (sync_clr[1] ^ sync_clr[2]) begin cf <= 0; cd <= 0; ce <= 0; cx <= 0; end
     end
     assign n_frames = cf; assign n_drop = cd; assign n_encap = ce; assign n_decap = cx;

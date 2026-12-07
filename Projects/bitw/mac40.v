@@ -121,26 +121,39 @@ module rx_mac (
             end
         end
     end
+    // CRC in two steps: the data part (256 -> 32 XOR trees, invalid bytes zeroed) is computed one cycle ahead and registered;
+    // the running CRC then only folds its own 32 -> 32 matrix with that register (the feedback loop is short)
+    reg         w2_v = 1'b0, w2_sop = 1'b0, w2_eop = 1'b0;
+    reg  [5:0]  w2_lb = 6'd32;
+    reg  [31:0] dpart_q = 32'd0;
+    wire [31:0] dpart, cpart;
+    crc32_256_d u_crcd (.data(w_d), .nbytes(w_eop ? w_lb : 6'd32), .dpart(dpart));
+    always @(posedge clk) begin w2_v <= w_v; w2_sop <= w_sop; w2_eop <= w_eop; w2_lb <= w_lb; dpart_q <= dpart; end
     reg  [31:0] crc = 32'hFFFF_FFFF, crc_q = 32'd0;
     reg  [5:0]  nb_q = 6'd32;
     reg         fin_v = 1'b0;
-    wire [31:0] crc_full, crc_out;
-    crc32_256 u_crc (.crc_in(w_sop ? 32'hFFFF_FFFF : crc), .data(w_d), .nbytes(w_eop ? w_lb : 6'd32), .crc_full(crc_full));
+    wire [31:0] crc_out;
+    crc32_256_c u_crcc (.crc_in(w2_sop ? 32'hFFFF_FFFF : crc), .cpart(cpart));
+    wire [31:0] crc_full = cpart ^ dpart_q;
     crc32_fin u_fin (.crc_full(crc_q), .nbytes(nb_q), .crc_out(crc_out));
     reg        bad_q = 1'b0, fin_v2 = 1'b0;
     reg [31:0] fin_q = 32'd0;
     always @(posedge clk) begin
-        fin_v <= w_v && w_eop; fin_v2 <= fin_v;
-        if (w_v) begin crc <= crc_full; crc_q <= crc_full; nb_q <= w_eop ? w_lb : 6'd32; end
+        fin_v <= w2_v && w2_eop; fin_v2 <= fin_v;
+        if (w2_v) begin crc <= crc_full; crc_q <= crc_full; nb_q <= w2_eop ? w2_lb : 6'd32; end
         if (fin_v) fin_q <= crc_out;                                  // finalisation (33-way mux of XOR networks) registered,
-        if (fin_v2) bad_q <= (fin_q != 32'hDEBB_20E3);                // compare one cycle later: bad_q is valid 3 cycles after the eop word
+        if (fin_v2) bad_q <= (fin_q != 32'hDEBB_20E3);                // compare one cycle later: bad_q is valid 4 cycles after the eop word
     end
-    // two delay stages so that bad_q is settled when the (stripped) eop word comes out (it reaches stage 3 three cycles after w_eop)
+    // three delay stages so that bad_q is settled when the (stripped) eop word comes out (it reaches stage 3 four cycles after w_eop)
+    reg          d0v = 1'b0, d0sop = 1'b0, d0eop = 1'b0, d0fe = 1'b0;
+    reg  [5:0]   d0lb = 6'd32;
+    reg  [255:0] d0d = 256'd0;
     reg          d1v = 1'b0, d1sop = 1'b0, d1eop = 1'b0, d2v = 1'b0, d2sop = 1'b0, d2eop = 1'b0, d1fe = 1'b0, d2fe = 1'b0;
     reg  [5:0]   d1lb = 6'd32, d2lb = 6'd32;
     reg  [255:0] d1d = 256'd0, d2d = 256'd0;
     always @(posedge clk) begin
-        d1v <= ev; d1sop <= esop; d1eop <= eeop; d1lb <= elb; d1d <= ed; d1fe <= efe;
+        d0v <= ev; d0sop <= esop; d0eop <= eeop; d0lb <= elb; d0d <= ed; d0fe <= efe;
+        d1v <= d0v; d1sop <= d0sop; d1eop <= d0eop; d1lb <= d0lb; d1d <= d0d; d1fe <= d0fe;
         d2v <= d1v; d2sop <= d1sop; d2eop <= d1eop; d2lb <= d1lb; d2d <= d1d; d2fe <= d1fe;
     end
     // ================= stage 3: MAC-control filter, error flag, counters =================
@@ -195,7 +208,8 @@ module fw_fifo (
     reg         drop = 1'b0;
     reg  [31:0] nin = 32'd0, ndrop = 32'd0, nout = 32'd0;
     reg  [2:0]  sync_wclr = 3'd0, sync_rclr = 3'd0;
-    wire        room = (wused < 13'd7680);
+    reg         room = 1'b0;                        // registered (one word of margin): the used-count compare is off the write path
+    always @(posedge wclk) room <= (wused < 13'd7679);
     wire        start_drop = iv && isop && (!room || wfull || tfull);
     wire        wr = iv && !(isop ? (!room || wfull || tfull) : drop);
     always @(posedge wclk) begin

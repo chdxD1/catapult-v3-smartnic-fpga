@@ -42,7 +42,7 @@ clean() {
     sudo ip netns add $FAR; sudo ip link set $CX3 netns $FAR
   fi
   sudo ip addr flush dev $NIC; sudo ip link set $NIC mtu 1600; sudo ip link set $NIC up
-  sudo $B --fwd 0 --punt 0 >/dev/null
+  sudo $B --fwd 0 --punt 0 >/dev/null; sudo $B --side n --pause 0 >/dev/null 2>&1 || true
 }
 # FRR instances: `ip netns exec` gives the process tree a private mount namespace, so each instance gets its own
 # directories bind-mounted over /etc/frr and /run/frr (the daemons keep their standard paths; no pathspace needed).
@@ -215,6 +215,7 @@ exit
 CFG
   # ---- the card follows the gw kernel
   sudo $B --side n --clear >/dev/null; sudo $B --side q --clear >/dev/null
+  sudo $B --side n --pause 1 >/dev/null     # PAUSE towards the host NIC when the 40G fabric side is oversubscribed (the NIC honours it: ethtool -a rx on)
   sudo rm -f /tmp/evpnd.log
   sudo systemd-run --unit evpnd --collect -p StandardOutput=append:/tmp/evpnd.log -p StandardError=append:/tmp/evpnd.log \
     ip netns exec gw $HERE/evpnd.py -v --ctl-vid 4000 >/dev/null                 # explicit: on the control VF ctl is not a VLAN sub-device
@@ -222,7 +223,7 @@ CFG
 }
 p() { local n=$1 dst=$2 what=$3; if ns $n ping -c 4 -i 0.2 -W 1 $dst >/dev/null 2>&1; then echo "OK    $what ($n -> $dst)"; else echo "FAIL  $what ($n -> $dst)"; fi; }
 pings() {
-  p wl  192.168.81.1  "workload -> anycast gateway SVI (punt + inject)"
+  p wl  192.168.81.1  "workload -> anycast gateway SVI (ARP answered by the card, ICMP punt + inject)"
   p wl2 192.168.82.1  "workload 2 -> anycast gateway SVI"
   p gw  192.168.90.2  "gateway underlay -> far (inject to fabric, raw punt back)"
   p wl  192.168.81.2  "L2VNI 10100: workload -> host behind far (ARP replicated by the card to the flood list, type-2 MAC -> act 5)"
@@ -235,7 +236,7 @@ pings() {
   p fh  10.77.0.1     "far -> prefix the workload advertised over BGP (type-5 -> L3VNI -> local next hop)"
   p wl2 10.77.0.1     "VLAN 200 -> workload-advertised prefix (BGP route, local next hop)"
   echo "--- IPv6"
-  p wl  2001:db8:81::1  "v6: workload -> anycast gateway SVI (/128 punt route, ND via punt)"
+  p wl  2001:db8:81::1  "v6: workload -> anycast gateway SVI (NS answered by the card: self route, ICMPv6 via punt)"
   p wl  2001:db8:81::2  "v6: L2VNI stretch workload -> host behind far (ND flooded by the kernel)"
   p wl  2001:db8:82::20 "v6: routing between local VLANs on the card (/128 from ND)"
   p wl2 2001:db8:81::10 "v6: other direction"
@@ -243,6 +244,13 @@ pings() {
   p fh  2001:db8:82::20 "v6: far -> workload via the L3VNI (act 7 on a decapsulated v6 frame)"
   p fh  2001:db8:77::1  "v6: far -> prefix the workload advertised over BGP (v6 session to the SVI)"
   p wl2 2001:db8:77::1  "v6: VLAN 200 -> workload-advertised prefix"
+  echo "--- responder"
+  local r g g6
+  r=$(sudo $B --side n | sed -n 's/.*answered \([0-9]*\).*/\1/p' | head -1)
+  if [ "${r:-0}" -gt 0 ]; then echo "OK    ARP/ND requests for the anycast gateway answered by the card ($r)"; else echo "FAIL  no ARP/ND request answered by the card"; fi
+  g=$(ns wl ip neigh show 192.168.81.1 | awk '{print $5}'); g6=$(ns wl ip -6 neigh show 2001:db8:81::1 | awk '{print $5}')
+  [ "$g" = "$GWMAC" ] && echo "OK    workload resolved the gateway IPv4 ($g)" || echo "FAIL  gateway IPv4 neighbour in wl: '$g'"
+  [ "$g6" = "$GWMAC" ] && echo "OK    workload resolved the gateway IPv6 ($g6)" || echo "FAIL  gateway IPv6 neighbour in wl: '$g6'"
 }
 iperf() {
   for t in "wl 192.168.81.2 fh L2VNI" "wl 192.168.82.20 wl2 routed-hairpin" "wl2 10.5.5.5 far L3VNI" "fh 192.168.82.20 wl2 L3VNI-inbound" "fh 10.77.0.1 wl BGP-prefix-inbound" "wl 2001:db8:82::20 wl2 v6-routed-hairpin" "wl2 2001:db8:5::5 far v6-L3VNI"; do

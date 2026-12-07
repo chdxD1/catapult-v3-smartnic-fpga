@@ -172,3 +172,6 @@ set_location_assignment PIN_A36 -to "mell_tx[2](n)"
 set_location_assignment PIN_B35 -to mell_tx[3]
 set_location_assignment PIN_B34 -to "mell_tx[3](n)"
 set_instance_assignment -name IO_STANDARD "HIGH SPEED DIFFERENTIAL I/O" -to mell_tx[*]
+
+# timing: the lookup engine runs at the 201 MHz recovered clock with little headroom; let the fitter work for it
+set_global_assignment -name OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT"

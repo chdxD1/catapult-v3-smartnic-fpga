@@ -79,7 +79,8 @@ module bitw (
     wire [31:0]  rx_f [0:1], rx_crc [0:1], rx_ctrl [0:1], rx_short [0:1];   // rx_mac of side s
     wire [31:0]  f_in [0:1], f_drop [0:1], f_lvl [0:1], f_out [0:1];        // fw_fifo written by side s's RX (read by the other TX)
     wire [31:0]  tx_f [0:1], tx_pz [0:1];                                    // tx_mac of side s
-    wire [31:0]  fw_l2 [0:1], fw_drop [0:1], fw_l3 [0:1], fw_dcp [0:1], fw_miss [0:1], fw_dbg [0:1];   // fwd of side s
+    wire [31:0]  fw_l2 [0:1], fw_drop [0:1], fw_l3 [0:1], fw_dcp [0:1], fw_miss [0:1], fw_dbg [0:1], fw_resp [0:1], fw_rlim [0:1];   // fwd of side s
+    wire [31:0]  plim [0:1];                         // punt rate limit per side {burst, tokens per 65536 cycles}
     wire [31:0]  ed_f [0:1], ed_drop [0:1], ed_enc [0:1], ed_dec [0:1];                         // frame_edit of side s's TX
     wire [31:0]  tx_dbg [0:1], ff_dbg [0:1];
     wire [31:0]  rp_cop [0:1], rp_drop [0:1];                                // BUM replicator (fabric TX only)
@@ -215,12 +216,13 @@ module bitw (
         wire [5:0]   clb;
         wire [255:0] cd;
         wire [198:0] desc_x, desc_h;
-        fwd #(.SIDE_N(s == 0)) fw (.clk(rxclk[s][0]), .clr(lctl[s][17]), .fwd_en(ctl_reg[17]), .punt_en(ctl_reg[16]), .gw_mac(gw_mac), .my_ip(my_ip),
+        fwd #(.SIDE_N(s == 0)) fw (.clk(rxclk[s][0]), .clr(lctl[s][17]), .fwd_en(ctl_reg[17]), .punt_en(ctl_reg[16]), .resp_en(ctl_reg[18]), .plim(plim[s]), .gw_mac(gw_mac), .my_ip(my_ip),
                  .ctl_vid(ctl_reg[11:0]), .ctl_pcp(ctl_reg[14:12]), .tw_we(twe), .tw_sel(tws), .tw_addr(twa), .tw_data(twd),
                  .iv(fv[s]), .isop(fsop[s]), .ieop(feop[s]), .ierr(ferr[s]), .ilb(flb[s]), .id(fd[s]),
                  .ov(cv), .osop(csop), .oeop(ceop), .oerr(cerr), .olb(clb), .od(cd), .en_x(en_x), .en_h(en_h), .desc_x(desc_x), .desc_h(desc_h),
                  .act_addr(act_addr[7:0]), .act_cap(act_ctl[0]), .learn_pop(act_ctl[1]), .act_q(fw_actq[s]), .learn_q(fw_learn[s]),
-                 .n_punt(cl_punt[s]), .n_inject(cl_inject[s]), .n_flood(cl_flood[s]), .n_l2(fw_l2[s]), .n_l3(fw_l3[s]), .n_drop(fw_drop[s]), .n_dcp(fw_dcp[s]), .n_miss(fw_miss[s]), .dbg(fw_dbg[s]));
+                 .n_punt(cl_punt[s]), .n_inject(cl_inject[s]), .n_flood(cl_flood[s]), .n_l2(fw_l2[s]), .n_l3(fw_l3[s]), .n_drop(fw_drop[s]), .n_dcp(fw_dcp[s]), .n_miss(fw_miss[s]),
+                 .n_resp(fw_resp[s]), .n_rlim(fw_rlim[s]), .dbg(fw_dbg[s]));
         if (s == 0) begin : hp
             fw_fifo fh (.wclk(rxclk[0][0]), .wclr(lctl[0][17]), .iv(cv && en_h), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(desc_h),
                         .n_in(h_in), .n_drop(h_drop), .n_level(h_lvl),
@@ -271,7 +273,7 @@ module bitw (
         .temp_export (temp_word),
         .gwmaclo_export (gwmac_lo), .gwmachi_export (gwmac_hi), .ctl_export (ctl_reg),
         .hin_export (h_in), .hdrop_export (h_drop), .hlvl_export (h_lvl), .hout_export (h_out),
-        .myip_export (my_ip), .twaddr_export (tw_addr), .twd0_export (tw_d0), .twd1_export (tw_d1), .twd2_export (tw_d2), .twd3_export (tw_d3), .twgo_export (tw_go),
+        .myip_export (my_ip), .plimn_export (plim[0]), .plimq_export (plim[1]), .twaddr_export (tw_addr), .twd0_export (tw_d0), .twd1_export (tw_d1), .twd2_export (tw_d2), .twd3_export (tw_d3), .twgo_export (tw_go),
         .actaddr_export (act_addr), .actctl_export (act_ctl), .actq_export (act_q), .learnhi_export (learn_q[63:32]), .learnlo_export (learn_q[31:0]),
         .i2c1_sda_in (sda_ch1), .i2c1_scl_in (scl_ch1), .i2c1_sda_oe (sda1_oe), .i2c1_scl_oe (scl1_oe),
         .i2c_sda_in (sda_ch2), .i2c_scl_in (scl_ch2), .i2c_sda_oe (sda2_oe), .i2c_scl_oe (scl2_oe),
@@ -287,7 +289,7 @@ module bitw (
         .nfin_export (f_in[0]), .nfdrop_export (f_drop[0]), .nflvl_export (f_lvl[0]), .nfout_export (f_out[0]), .ntxf_export (tx_f[0]), .ntxpz_export (tx_pz[0]), .ntxg_export (n_txg[0]),
         .nfl2_export (fw_l2[0]), .nfdrp_export (fw_drop[0]), .nfl3_export (fw_l3[0]), .nfdcp_export (fw_dcp[0]), .nfmiss_export (fw_miss[0]),
         .ntxdbg_export (tx_dbg[0]), .nffdbg_export (ff_dbg[0]), .npunt_export (cl_punt[0]), .ninject_export (cl_inject[0]), .nflood_export (cl_flood[0]),
-        .nef_export (ed_f[0]), .nedrop_export (ed_drop[0]), .neenc_export (ed_enc[0]), .nedec_export (ed_dec[0]), .nfdbg_export (fw_dbg[0]), .nrcop_export (rp_cop[0]), .nrdrop_export (rp_drop[0]),
+        .nef_export (ed_f[0]), .nedrop_export (ed_drop[0]), .neenc_export (ed_enc[0]), .nedec_export (ed_dec[0]), .nfdbg_export (fw_dbg[0]), .nrcop_export (rp_cop[0]), .nrdrop_export (rp_drop[0]), .nresp_export (fw_resp[0]), .nrlim_export (fw_rlim[0]),
         // side Q registers
         .qlctl_export (lctl[1]), .qlstat_export (lstat[1]),
         .qfreq0_export (freq[1][0]), .qfreq1_export (freq[1][1]), .qfreq2_export (freq[1][2]), .qfreq3_export (freq[1][3]),
@@ -299,7 +301,7 @@ module bitw (
         .qfin_export (f_in[1]), .qfdrop_export (f_drop[1]), .qflvl_export (f_lvl[1]), .qfout_export (f_out[1]), .qtxf_export (tx_f[1]), .qtxpz_export (tx_pz[1]), .qtxg_export (n_txg[1]),
         .qfl2_export (fw_l2[1]), .qfdrp_export (fw_drop[1]), .qfl3_export (fw_l3[1]), .qfdcp_export (fw_dcp[1]), .qfmiss_export (fw_miss[1]),
         .qtxdbg_export (tx_dbg[1]), .qffdbg_export (ff_dbg[1]), .qpunt_export (cl_punt[1]), .qinject_export (cl_inject[1]), .qflood_export (cl_flood[1]),
-        .qef_export (ed_f[1]), .qedrop_export (ed_drop[1]), .qeenc_export (ed_enc[1]), .qedec_export (ed_dec[1]), .qfdbg_export (fw_dbg[1]), .qrcop_export (rp_cop[1]), .qrdrop_export (rp_drop[1]),
+        .qef_export (ed_f[1]), .qedrop_export (ed_drop[1]), .qeenc_export (ed_enc[1]), .qedec_export (ed_dec[1]), .qfdbg_export (fw_dbg[1]), .qrcop_export (rp_cop[1]), .qrdrop_export (rp_drop[1]), .qresp_export (fw_resp[1]), .qrlim_export (fw_rlim[1]),
         // capture RAMs
         .capn0_clk2_clk (rxclk[0][0]), .capn0_reset2_reset (1'b0), .capn0_reset2_reset_req (1'b0), .capn0_s2_address (cap_addr[0][0]), .capn0_s2_chipselect (cap_wr[0][0]), .capn0_s2_clken (1'b1), .capn0_s2_write (cap_wr[0][0]), .capn0_s2_writedata (cap_data[0][0]), .capn0_s2_byteenable (16'hFFFF), .capn0_s2_readdata (),
         .capn1_clk2_clk (rxclk[0][1]), .capn1_reset2_reset (1'b0), .capn1_reset2_reset_req (1'b0), .capn1_s2_address (cap_addr[0][1]), .capn1_s2_chipselect (cap_wr[0][1]), .capn1_s2_clken (1'b1), .capn1_s2_write (cap_wr[0][1]), .capn1_s2_writedata (cap_data[0][1]), .capn1_s2_byteenable (16'hFFFF), .capn1_s2_readdata (),

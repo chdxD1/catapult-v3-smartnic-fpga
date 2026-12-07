@@ -17,6 +17,8 @@ module tb_edit;
     reg [7:0] expq [0:(1<<22)-1]; integer eq_w = 0, eq_r = 0;
     function [15:0] csum16; input integer off; input integer n; integer i; reg [31:0] s; begin s = 0; for (i = 0; i < n; i = i + 2) s = s + {ob[off+i], ob[off+i+1]}; while (s > 32'hFFFF) s = (s & 32'hFFFF) + (s >> 16); csum16 = ~s[15:0]; end endfunction
     function [15:0] csum16f; input integer off; input integer n; integer i; reg [31:0] s; begin s = 0; for (i = 0; i < n; i = i + 2) s = s + {fb[off+i], fb[off+i+1]}; while (s > 32'hFFFF) s = (s & 32'hFFFF) + (s >> 16); csum16f = ~s[15:0]; end endfunction
+    function [15:0] csum_na; input integer at; integer i; reg [31:0] s; begin   // ICMPv6 checksum of the NA at ob[at] = IPv6 header (pseudo header + 32-byte body)
+        s = 32 + 58; for (i = 8; i < 72; i = i + 2) s = s + {ob[at+i], ob[at+i+1]}; while (s > 32'hFFFF) s = (s & 32'hFFFF) + (s >> 16); csum_na = ~s[15:0]; end endfunction
     integer nsent = 0, nexp = 0;
     task put_vxh; input integer at; input integer inner; input [31:0] rip; input [47:0] rmac; input [23:0] vni; integer ipl, udl, i; reg [15:0] ck;
         begin
@@ -41,6 +43,7 @@ module tb_edit;
             if (istag) begin fb[12] = 8'h81; fb[13] = 0; fb[14] = 8'h60 | ((100 >> 8) & 15); fb[15] = 100; end
             if (v6) begin fb[l3-2] = 8'h86; fb[l3-1] = 8'hDD; fb[l3] = 8'h60; fb[l3+7] = 8'd64; ipl = 40; end
             else begin fb[l3-2] = 8'h08; fb[l3-1] = 8'h00; fb[l3] = 8'h45; fb[l3+8] = 8'd64; fb[l3+10] = 0; fb[l3+11] = 0; ck = csum16f(l3, 20); fb[l3+10] = ck[15:8]; fb[l3+11] = ck[7:0]; ipl = 20; end
+            if (act == 10 && !v6) begin fb[l3-2] = 8'h08; fb[l3-1] = 8'h06; end
             if (!istag && !dcp) begin fb[12] = fb[l3-2]; fb[13] = fb[l3-1]; end
             inner = len - (istag ? 4 : 0); k = istag ? 16 : 12;
             olen = 0;
@@ -66,6 +69,26 @@ module tb_edit;
                     pos = pos + ipl;
                     for (m = l3 + ipl; m < len; m = m + 1) ob[pos + m - l3 - ipl] = fb[m];
                     olen = pos + len - l3 - ipl;
+                end
+                10: begin
+                    for (m = 0; m < 6; m = m + 1) begin ob[m] = fb[6+m]; ob[6+m] = RTMAC[8*(5-m) +: 8]; end
+                    pos = 12;
+                    if (istag) begin ob[12] = 8'h81; ob[13] = 0; ob[14] = (pcp << 5) | (vid >> 8); ob[15] = vid & 255; pos = 16; end
+                    if (v6) begin
+                        ob[pos] = 8'h86; ob[pos+1] = 8'hDD; pos = pos + 2;
+                        ob[pos] = 8'h60; ob[pos+1] = 0; ob[pos+2] = 0; ob[pos+3] = 0; ob[pos+4] = 0; ob[pos+5] = 32; ob[pos+6] = 58; ob[pos+7] = 255;
+                        for (m = 0; m < 16; m = m + 1) begin ob[pos+8+m] = fb[l3+48+m]; ob[pos+24+m] = fb[l3+8+m]; ob[pos+48+m] = fb[l3+48+m]; end
+                        ob[pos+40] = 8'h88; ob[pos+41] = 0; ob[pos+42] = 0; ob[pos+43] = 0; ob[pos+44] = 8'hE0; ob[pos+45] = 0; ob[pos+46] = 0; ob[pos+47] = 0;
+                        ob[pos+64] = 2; ob[pos+65] = 1; for (m = 0; m < 6; m = m + 1) ob[pos+66+m] = RTMAC[8*(5-m) +: 8];
+                        ck = csum_na(pos); ob[pos+42] = ck[15:8]; ob[pos+43] = ck[7:0];
+                        olen = pos + 72;
+                    end else begin
+                        ob[pos] = 8'h08; ob[pos+1] = 8'h06; pos = pos + 2;
+                        ob[pos] = 0; ob[pos+1] = 1; ob[pos+2] = 8; ob[pos+3] = 0; ob[pos+4] = 6; ob[pos+5] = 4; ob[pos+6] = 0; ob[pos+7] = 2;
+                        for (m = 0; m < 6; m = m + 1) begin ob[pos+8+m] = RTMAC[8*(5-m) +: 8]; ob[pos+18+m] = fb[l3+8+m]; end
+                        for (m = 0; m < 4; m = m + 1) begin ob[pos+14+m] = fb[l3+24+m]; ob[pos+24+m] = fb[l3+14+m]; end
+                        olen = pos + 28;
+                    end
                 end
                 default: begin for (m = 0; m < len; m = m + 1) ob[m] = fb[m]; olen = len; end
             endcase
@@ -105,7 +128,8 @@ module tb_edit;
     initial begin
         repeat (3) @(posedge clk);
         for (t = 0; t < 1200; t = t + 1) begin
-            len = 64 + (($random & 32'h7fffffff) % 1451); tg = $random & 1; v6 = $random & 1; act = ($random & 32'h7fffffff) % 10; dcp = 0;
+            len = 64 + (($random & 32'h7fffffff) % 1451); tg = $random & 1; v6 = $random & 1; act = ($random & 32'h7fffffff) % 11; dcp = 0;
+            if (act == 10 && len < 90) len = 90;
             if ((act == 7 || act == 8) && ($random & 1)) begin dcp = 1; if (len < 110) len = 110; end
             if ((act == 6 || act == 9) && len < 70) len = 70;
             if (act != 1) begin fl[fi] = len; fa[fi] = act; ft[fi] = tg; f6[fi] = v6; fdc[fi] = dcp; fi = fi + 1; end

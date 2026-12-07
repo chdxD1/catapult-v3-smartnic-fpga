@@ -4,13 +4,14 @@
   sudo tools/bitw.py                          # both sides: locks, alignment, counters (rx_mac, fwd, FIFOs, editor, tx_mac)
   sudo tools/bitw.py --side n --clear         # per-side knobs: --clear --xreset --lpbk MASK --no-am 0|1 --rxinv MASK --txinv MASK --pause 0|1
   sudo tools/bitw.py --fwd 1 --punt 1 --gw-mac 02:ca:7a:00:00:10 --my-ip 192.168.90.1 --ctl 4000 0
+  sudo tools/bitw.py --resp 1 --punt-limit 50000   # ARP/ND responder for the anycast gateway on, punts limited to 50k frames/s per side
   sudo tools/bitw.py --tables-clear           # zero every table (both sides' copies) and the local state file
   sudo tools/bitw.py --vtep 0 192.168.90.2 7c:fe:90:b4:b5:80
   sudo tools/bitw.py --vlan 100 l3=1 vrf=1 l2vni=10100 svi=192.168.81.1
   sudo tools/bitw.py --flood 100 192.168.90.2,192.168.90.3   # BUM flood list of VLAN 100 (VTEP IPs; MACs from the VTEP entries) | --flood-del 100
   sudo tools/bitw.py --vni 10100 l2 100   |   --vni 20001 l3 1
   sudo tools/bitw.py --mac 100 00:00:00:00:00:a1 remote 0   |   --mac 100 02:00:00:00:01:10 local 100
-  sudo tools/bitw.py --nh 1 local 200 02:00:00:00:02:20   |   --nh 2 remote 0 20001 00:11:22:33:44:dd   |   --nh 0 punt
+  sudo tools/bitw.py --nh 1 local 200 02:00:00:00:02:20   |   --nh 2 remote 0 20001 00:11:22:33:44:dd   |   --nh 0 punt   |   --nh 4 self
   sudo tools/bitw.py --route 1 192.168.82.20/32 1   |   --default 1 0   |   --route 1 2001:db8:82::/64 1 (IPv6: lengths 32..64 step 4, 80, 96, 112, 120, 124, 127, 128; others are expanded)
   sudo tools/bitw.py --load topo.json         # everything above from one file (see evpn_test.sh)
   sudo tools/bitw.py --activity              # read + clear the activity bitmaps: local MACs / neighbour /32s seen as source on the NIC side
@@ -24,22 +25,31 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("qsfp40am", os.path.join(HERE, "qsfp40am.py"))
 q = importlib.util.module_from_spec(spec); spec.loader.exec_module(q)
 t = q.t
-SYSID = int(os.environ.get("BITW_SYSID", "0xCA7A0010"), 0)        # BITW_SYSID=0xCA7A000E to drive an older bitstream (tables may differ)
-SIDE = {"n": 0x400, "q": 0x700}
+SYSID = int(os.environ.get("BITW_SYSID", "0xCA7A0011"), 0)        # BITW_SYSID=0xCA7A000E to drive an older bitstream (tables may differ)
+SIDE = {"n": 0x400, "q": 0x800}
 CAP = {"n": 0x10000, "q": 0x20000}
 RATE = {"n": 201.416, "q": 161.133}
 REG = {"lctl": 0x00, "lstat": 0x10, "freq": 0x20, "am": 0x60, "bad": 0xA0, "blk": 0xE0, "align": 0x120, "amg": 0x130,
        "rxf": 0x140, "rxcrc": 0x150, "rxctrl": 0x160, "rxshort": 0x170, "fin": 0x180, "fdrop": 0x190, "flvl": 0x1A0, "fout": 0x1B0,
        "txf": 0x1C0, "txpz": 0x1D0, "txg": 0x1E0, "fl2": 0x1F0, "fdrp": 0x200, "fl3": 0x210, "fdcp": 0x220, "fmiss": 0x230, "txdbg": 0x240, "ffdbg": 0x250,
-       "punt": 0x260, "inject": 0x270, "flood": 0x280, "ef": 0x290, "edrop": 0x2A0, "eenc": 0x2B0, "edec": 0x2C0, "fdbg": 0x2D0, "rcop": 0x2E0, "rdrop": 0x2F0}
-GLB = {"gwmaclo": 0xC0, "gwmachi": 0xD0, "ctl": 0xE0, "hin": 0xF0, "hdrop": 0x100, "hlvl": 0x110, "hout": 0x120,
+       "punt": 0x260, "inject": 0x270, "flood": 0x280, "ef": 0x290, "edrop": 0x2A0, "eenc": 0x2B0, "edec": 0x2C0, "fdbg": 0x2D0, "rcop": 0x2E0, "rdrop": 0x2F0, "resp": 0x300, "rlim": 0x310}
+GLB = {"plimn": 0x60, "plimq": 0x70, "gwmaclo": 0xC0, "gwmachi": 0xD0, "ctl": 0xE0, "hin": 0xF0, "hdrop": 0x100, "hlvl": 0x110, "hout": 0x120,
        "myip": 0x130, "twaddr": 0x140, "twd0": 0x150, "twd1": 0x160, "twd2": 0x170, "twd3": 0x190, "twgo": 0x1A0,
        "actaddr": 0x1B0, "actctl": 0x1C0, "actq": 0x1D0, "learnhi": 0x1E0, "learnlo": 0x1F0}
 TBL = {"vlan": 0, "mac0": 1, "mac1": 2, "vni0": 3, "vni1": 4, "vtep": 5, "route": 6, "default": 7, "nh": 8, "rt6lo": 9, "rt6hi": 10, "default6": 11, "flood": 12}
 FLOOD_SLOTS = 4096
 L6 = [32, 36, 40, 44, 48, 52, 56, 60, 64, 80, 96, 112, 120, 124, 127, 128]      # IPv6 prefix lengths with a hash table (fwd.v L6)
 STATE = "/var/tmp/bitw_tables.json"
-NH_TYPES = {"punt": 0, "local": 1, "remote": 2, "drop": 3}
+NH_TYPES = {"punt": 0, "local": 1, "remote": 2, "drop": 3, "self": 4}      # self: a local address of an SVI (punted; the card answers ND for it)
+
+def plim_regs(pps):
+    """punt rate limit registers per side for pps frames/s: {burst[31:16], tokens per 65536 RX clocks[15:0]}; 0 = off"""
+    out = {}
+    for s, reg in (("n", "plimn"), ("q", "plimq")):
+        rate = round(pps * 65536 / (RATE[s] * 1e6)) if pps else 0
+        out[reg] = 0 if not pps else (max(8, 4 * rate) << 16) | max(1, rate)
+    return out
+def plim_pps(v, s): return (v & 0xFFFF) * RATE[s] * 1e6 / 65536
 
 def mac2int(m): return int(m.replace(":", ""), 16)
 def int2mac(v): return ":".join(f"{(v >> (8 * k)) & 255:02x}" for k in range(5, -1, -1))
@@ -220,8 +230,10 @@ class Tables:
         for v in cfg.get("nhs", []): self.nh(v["idx"], v["type"], v.get("vid", 0), v.get("dmac", "00:00:00:00:00:00"), v.get("vtep", 0), v.get("vni", 0))
         for v in cfg.get("routes", []): self.route(v["vrf"], v["prefix"], v["nh"])
         for v in cfg.get("macs", []): self.mac(v["bd"], v["mac"], v.get("remote"), v.get("vid", 0))
-        for k in ("punt", "fwd"):
-            if k in cfg: c = b.rd(GLB["ctl"]); bit = 16 if k == "punt" else 17; b.wr(GLB["ctl"], (c & ~(1 << bit)) | (int(cfg[k]) << bit))
+        for k, bit in (("punt", 16), ("fwd", 17), ("resp", 18)):
+            if k in cfg: c = b.rd(GLB["ctl"]); b.wr(GLB["ctl"], (c & ~(1 << bit)) | (int(cfg[k]) << bit))
+        if "punt_limit" in cfg:
+            for reg, v in plim_regs(int(cfg["punt_limit"])).items(): b.wr(GLB[reg], v)
 
 def status(b, s):
     base = SIDE[s]; rd = lambda r, i=0: b.rd(base + REG[r] + 16 * i)
@@ -229,7 +241,8 @@ def status(b, s):
     if s == "n":
         c = b.rd(GLB["ctl"]); m = (b.rd(GLB["gwmachi"]) << 32) | b.rd(GLB["gwmaclo"])
         print(f"gateway MAC {int2mac(m)}  VTEP IP {ipaddress.IPv4Address(b.rd(GLB['myip']))}  control VLAN {c & 0xFFF} pcp {(c >> 12) & 7}  "
-              f"punt/inject {'ON' if c >> 16 & 1 else 'off'}  forwarding {'ON' if c >> 17 & 1 else 'off (pass-through)'}")
+              f"punt/inject {'ON' if c >> 16 & 1 else 'off'}  forwarding {'ON' if c >> 17 & 1 else 'off (pass-through)'}  ARP/ND responder {'ON' if c >> 18 & 1 else 'off'}  "
+              f"punt limit n/q {plim_pps(b.rd(GLB['plimn']), 'n'):.0f}/{plim_pps(b.rd(GLB['plimq']), 'q'):.0f} frames/s")
     print(f"side {s} ({'NIC lanes 12.89' if s == 'n' else 'QSFP lanes 10.3125'} Gb/s)   lane 3210")
     for name, sh in (("lockedtoref", 0), ("lockedtodata", 4), ("blk_lock", 8), ("rx_ready", 12), ("cap_done", 20), ("tx_ready", 24)):
         print(f"  {name:13s}  {(st >> sh) & 0xF:04b}")
@@ -244,7 +257,8 @@ def status(b, s):
     print(f"  rx_mac: frames {rd('rxf')}  crc errors {rd('rxcrc')}  pause/ctrl dropped {rd('rxctrl')}  runts {rd('rxshort')}   pause gen {'on' if ctl >> 23 & 1 else 'off'}")
     print(f"  fifo (fed by this RX): in {rd('fin')}  drops {rd('fdrop')}  level {rd('flvl')} words  out {rd('fout')}   |   this TX: frames {rd('txf')}  pause frames {rd('txpz')}  groups {rd('txg')}")
     fd = rd('fdbg')
-    print(f"  fwd: L2 {rd('fl2')}  routed {rd('fl3')}  decap->vlan {rd('fdcp')}  punted {rd('punt')}  injected {rd('inject')}  flooded {rd('flood')}  dropped {rd('fdrp')} (table misses {rd('fmiss')})  result underflows {fd >> 16}"
+    print(f"  fwd: L2 {rd('fl2')}  routed {rd('fl3')}  decap->vlan {rd('fdcp')}  punted {rd('punt')}  injected {rd('inject')}  flooded {rd('flood')}  dropped {rd('fdrp')} (table misses {rd('fmiss')})  "
+          f"answered {rd('resp')}  rate-limited {rd('rlim')}  result underflows {fd >> 16}"
           + (f"  learn FIFO drops {(fd >> 8) & 255}  head {'valid' if b.rd(GLB['learnhi']) >> 31 else 'empty'}" if s == "n" else ""))
     print(f"  editor (this TX): frames {rd('ef')}  dropped {rd('edrop')}  encapsulated {rd('eenc')}  decapsulated {rd('edec')}" + (f"   hairpin fifo: in {b.rd(GLB['hin'])} drops {b.rd(GLB['hdrop'])} level {b.rd(GLB['hlvl'])} out {b.rd(GLB['hout'])}" if s == "n"
           else f"   BUM replicator: copies {rd('rcop')}  dropped: too long {rd('rdrop') >> 16} empty list {rd('rdrop') & 0xFFFF}"))
@@ -262,6 +276,8 @@ def main():
     ap.add_argument("--my-ip", dest="myip", help="local VTEP IP")
     ap.add_argument("--ctl", nargs="+", metavar="X", help="control VLAN: VID [PCP]")
     ap.add_argument("--punt", type=int, choices=(0, 1), help="punt/inject enable"); ap.add_argument("--fwd", type=int, choices=(0, 1), help="forwarding (tables) enable; 0 = transparent pass-through")
+    ap.add_argument("--resp", type=int, choices=(0, 1), help="ARP/ND responder for the anycast gateway (SVI addresses / self routes)")
+    ap.add_argument("--punt-limit", type=int, dest="plim", metavar="PPS", help="punt rate limit per side, frames/s (0 = off)")
     ap.add_argument("--tables-clear", action="store_true", dest="tclear", help="zero all tables")
     ap.add_argument("--tables", action="store_true", help="print the programmed entries (state file)")
     ap.add_argument("--vlan", nargs="+", metavar="X", help="VID [l3=0|1 punt=0|1 vrf=N l2vni=N svi=IP flood=LISTSTART]"); ap.add_argument("--vlan-del", type=int, metavar="VID")
@@ -283,12 +299,16 @@ def main():
     if a.gwmac:
         m = int(a.gwmac.replace(":", ""), 16); b.wr(GLB["gwmaclo"], m & 0xFFFFFFFF); b.wr(GLB["gwmachi"], m >> 32); print(f"gateway MAC {a.gwmac}")
     if a.myip: b.wr(GLB["myip"], ip2int(a.myip)); print(f"VTEP IP {a.myip}")
-    if a.ctl or a.punt is not None or a.fwd is not None:
+    if a.ctl or a.punt is not None or a.fwd is not None or a.resp is not None:
         c = b.rd(GLB["ctl"])
         if a.ctl: c = (c & ~0x7FFF) | (int(a.ctl[0], 0) & 0xFFF) | ((int(a.ctl[1], 0) & 7) << 12 if len(a.ctl) > 1 else 0)
         if a.punt is not None: c = (c & ~(1 << 16)) | (a.punt << 16)
         if a.fwd is not None: c = (c & ~(1 << 17)) | (a.fwd << 17)
-        b.wr(GLB["ctl"], c); print(f"control VLAN {c & 0xFFF} pcp {(c >> 12) & 7} punt {'on' if c >> 16 & 1 else 'off'} forwarding {'on' if c >> 17 & 1 else 'off'}")
+        if a.resp is not None: c = (c & ~(1 << 18)) | (a.resp << 18)
+        b.wr(GLB["ctl"], c); print(f"control VLAN {c & 0xFFF} pcp {(c >> 12) & 7} punt {'on' if c >> 16 & 1 else 'off'} forwarding {'on' if c >> 17 & 1 else 'off'} responder {'on' if c >> 18 & 1 else 'off'}")
+    if a.plim is not None:
+        for reg, v in plim_regs(a.plim).items(): b.wr(GLB[reg], v)
+        print(f"punt limit n/q {plim_pps(b.rd(GLB['plimn']), 'n'):.0f}/{plim_pps(b.rd(GLB['plimq']), 'q'):.0f} frames/s")
     tb = Tables(b); did_tables = False
     if a.tclear: tb.clear(); print("all tables cleared"); did_tables = True
     if a.load: tb.load(json.load(open(a.load)), b); print(f"loaded {a.load}"); did_tables = True

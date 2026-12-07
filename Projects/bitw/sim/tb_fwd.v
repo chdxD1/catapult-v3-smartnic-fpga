@@ -10,18 +10,19 @@ module tb_fwd;
     wire iv_n = iv && cur_side, iv_q = iv && !cur_side;
     wire ovn, osopn, oeopn, oerrn; wire [5:0] olbn; wire [255:0] odn; wire enxn, enhn; wire [198:0] dxn, dhn;
     wire ovq, osopq, oeopq, oerrq; wire [5:0] olbq; wire [255:0] odq; wire enxq, enhq; wire [198:0] dxq, dhq;
-    wire [31:0] cn [0:8]; wire [31:0] cq [0:8];
+    wire [31:0] cn [0:10]; wire [31:0] cq [0:10];
+    reg resp_en = 1; reg [31:0] plim = 0;
     reg [7:0] act_addr = 0; reg act_cap = 0, learn_pop = 0; wire [31:0] act_q; wire [63:0] learn_q;
-    fwd #(.SIDE_N(1)) n (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
+    fwd #(.SIDE_N(1), .TB(8)) n (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .resp_en(resp_en), .plim(plim), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
         .tw_we(tw_we), .tw_sel(tw_sel), .tw_addr(tw_addr), .tw_data(tw_data), .iv(iv_n), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id),
         .ov(ovn), .osop(osopn), .oeop(oeopn), .oerr(oerrn), .olb(olbn), .od(odn), .en_x(enxn), .en_h(enhn), .desc_x(dxn), .desc_h(dhn),
         .act_addr(act_addr), .act_cap(act_cap), .learn_pop(learn_pop), .act_q(act_q), .learn_q(learn_q),
-        .n_punt(cn[0]), .n_inject(cn[1]), .n_flood(cn[2]), .n_l2(cn[3]), .n_l3(cn[4]), .n_drop(cn[5]), .n_dcp(cn[6]), .n_miss(cn[7]), .dbg(cn[8]));
-    fwd #(.SIDE_N(0)) q (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
+        .n_punt(cn[0]), .n_inject(cn[1]), .n_flood(cn[2]), .n_l2(cn[3]), .n_l3(cn[4]), .n_drop(cn[5]), .n_dcp(cn[6]), .n_miss(cn[7]), .n_resp(cn[9]), .n_rlim(cn[10]), .dbg(cn[8]));
+    fwd #(.SIDE_N(0), .TB(8)) q (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .resp_en(resp_en), .plim(plim), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
         .tw_we(tw_we), .tw_sel(tw_sel), .tw_addr(tw_addr), .tw_data(tw_data), .iv(iv_q), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id),
         .ov(ovq), .osop(osopq), .oeop(oeopq), .oerr(oerrq), .olb(olbq), .od(odq), .en_x(enxq), .en_h(enhq), .desc_x(dxq), .desc_h(dhq),
         .act_addr(8'd0), .act_cap(1'b0), .learn_pop(1'b0), .act_q(), .learn_q(),
-        .n_punt(cq[0]), .n_inject(cq[1]), .n_flood(cq[2]), .n_l2(cq[3]), .n_l3(cq[4]), .n_drop(cq[5]), .n_dcp(cq[6]), .n_miss(cq[7]), .dbg(cq[8]));
+        .n_punt(cq[0]), .n_inject(cq[1]), .n_flood(cq[2]), .n_l2(cq[3]), .n_l3(cq[4]), .n_drop(cq[5]), .n_dcp(cq[6]), .n_miss(cq[7]), .n_resp(cq[9]), .n_rlim(cq[10]), .dbg(cq[8]));
     task tw; input [3:0] sel; input [15:0] addr; input [127:0] data; begin @(negedge clk); tw_we = 1; tw_sel = sel; tw_addr = addr; tw_data = data; @(negedge clk); tw_we = 0; end endtask
     // table helpers (same layouts as the host tool)
     task set_vlan; input [11:0] vid; input l3; input punt; input floodv; input [11:0] fstart; input [7:0] vrf; input [23:0] l2vni; input [31:0] svi;
@@ -41,7 +42,7 @@ module tb_fwd;
               if (gi < 0) begin $display("unsupported v6 length %0d", len); $finish; end
               h = crc32_8b(key6(len, vrf, pfx)); tw(9, 0, pfx); tw(10, {2'd0, gi[4:0], h[8:0]}, {96'd0, nh, 3'd0, 1'b1, len, vrf}); end endtask
     task set_def6; input [7:0] vrf; input [11:0] nh; tw(11, vrf, {112'd0, nh, 3'd0, 1'b1}); endtask
-    task set_nh; input [11:0] idx; input [1:0] typ; input [11:0] vid; input [47:0] dmac; input [7:0] vtep; input [23:0] vni; tw(8, idx, {32'd0, vni, vtep, dmac, vid, 2'd0, typ}); endtask
+    task set_nh; input [11:0] idx; input [2:0] typ; input [11:0] vid; input [47:0] dmac; input [7:0] vtep; input [23:0] vni; tw(8, idx, {32'd0, vni, vtep, dmac, vid, 1'b0, typ}); endtask   // typ 4 = self
     // frames
     reg [7:0] fb [0:255]; integer flen;
     task eth; input [47:0] dst; input [47:0] src; input [11:0] vid; input [15:0] et; integer i; begin
@@ -65,6 +66,19 @@ module tb_fwd;
         flen = flen + 40;
     end endtask
     task pad; input integer total; begin while (flen < total) begin fb[flen] = flen; flen = flen + 1; end end endtask
+    task arp; input [15:0] op; input [47:0] sha; input [31:0] spa; input [31:0] tpa; integer i; begin   // 28-byte ARP body (tha zero)
+        fb[flen] = 0; fb[flen+1] = 1; fb[flen+2] = 8; fb[flen+3] = 0; fb[flen+4] = 6; fb[flen+5] = 4; fb[flen+6] = op[15:8]; fb[flen+7] = op[7:0];
+        for (i = 0; i < 6; i = i + 1) begin fb[flen+8+i] = sha[8*(5-i) +: 8]; fb[flen+18+i] = 0; end
+        for (i = 0; i < 4; i = i + 1) begin fb[flen+14+i] = spa[8*(3-i) +: 8]; fb[flen+24+i] = tpa[8*(3-i) +: 8]; end
+        flen = flen + 28;
+    end endtask
+    task ns; input [127:0] tgt; integer i; begin                                                        // 32-byte neighbour solicitation
+        for (i = 0; i < 8; i = i + 1) fb[flen+i] = 0;
+        fb[flen] = 8'd135;
+        for (i = 0; i < 16; i = i + 1) fb[flen+8+i] = tgt[8*(15-i) +: 8];
+        fb[flen+24] = 1; fb[flen+25] = 1; for (i = 0; i < 6; i = i + 1) fb[flen+26+i] = MB1[8*(5-i) +: 8];
+        flen = flen + 32;
+    end endtask
     task vxlan; input [31:0] odst; input [15:0] dport; input [23:0] vni; input [47:0] idst; input [15:0] iet; integer i; begin
         eth(VTM, 48'h7CFE90B4B580, 0, 16'h0800); ip4(odst, 64, 17, 200);
         fb[flen] = 8'hC0; fb[flen+1] = 0; fb[flen+2] = dport[15:8]; fb[flen+3] = dport[7:0]; fb[flen+4] = 0; fb[flen+5] = 200; fb[flen+6] = 0; fb[flen+7] = 0; flen = flen + 8;
@@ -121,7 +135,8 @@ module tb_fwd;
         set_route(1, 32'hC0A8510A, 32, 1);   // the neighbour /32 of the test frames' source IP (activity)
         set_vni(24'd10100, 0, 100, 0); set_vni(24'd20001, 1, 0, 1);
         set_route6(1, 128'h20010DB8_00820000_00000000_00000000, 64, 1); set_route6(1, 128'h20010DB8_00050000_00000000_00000000, 48, 2);
-        set_route6(1, 128'h20010DB8_00070000_00000000_00000000, 48, 3); set_route6(1, 128'h20010DB8_00810000_00000000_00000001, 128, 0);
+        set_nh(4, 4, 0, 0, 0, 0);                                                                 // self: a local address of the SVI
+        set_route6(1, 128'h20010DB8_00070000_00000000_00000000, 48, 3); set_route6(1, 128'h20010DB8_00810000_00000000_00000001, 128, 4);
         set_route6(1, 128'h20010DB8_00810000_00000000_00000010, 128, 1); set_def6(1, 0);
         repeat (4) @(negedge clk);
         // ---- N side (the Q instance sees the same frames but its expectations are queued separately: side bit) ----
@@ -154,6 +169,29 @@ module tb_fwd;
         eth(GW, MB1, 100, 16'h86DD); ip6(128'hFE800000_00000000_00000000_00000001, 64, 6, 40); send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));   // 13g v6 link-local -> punt
         eth(GW, MB1, 100, 16'h86DD); ip6(128'h20010DB8_00990000_00000000_00000001, 64, 6, 40); send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));   // 13h v6 default -> punt
         eth(GW, MB1, 100, 16'h86DD); ip6(128'h20010DB8_00820000_00000000_00000005, 1, 6, 40);  send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));   // 13i hop limit 1
+        // ---- ARP / ND responder (N side) ----
+        eth(48'hFFFFFFFFFFFF, MB1, 100, 16'h0806); arp(1, MB1, 32'hC0A8510A, SVI100);          send(1, 0, 1, NONE, D(10, 100, 0, 0, 0, 0, 0, 0));                   // 24 ARP request for the SVI -> answered
+        eth(GW, MB1, 100, 16'h0806); arp(1, MB1, 32'hC0A8510A, SVI100);                        send(1, 0, 1, NONE, D(10, 100, 0, 0, 0, 0, 0, 0));                   // 25 unicast request (probe) -> answered
+        eth(48'hFFFFFFFFFFFF, MB1, 100, 16'h0806); arp(1, MB1, 32'hC0A8510A, 32'hC0A85105);    xfx = {12'd16, 1'b1}; send(1, 1, 1, FLOOD, D(3, 4000, 0, 0, 0, 0, 0, 0));   // 26 for another host -> flood + punt
+        eth(48'hFFFFFFFFFFFF, MB1, 100, 16'h0806); arp(2, MB1, SVI100, SVI100);                xfx = {12'd16, 1'b1}; send(1, 1, 1, FLOOD, D(3, 4000, 0, 0, 0, 0, 0, 0));   // 27 a reply, not a request
+        eth(48'h3333FF000001, MB1, 100, 16'h86DD); ip6(128'hFF020000_00000000_00000001_FF000001, 255, 58, 32); ns(128'h20010DB8_00810000_00000000_00000001);
+                                                                                                send(1, 0, 1, NONE, D(10, 100, 0, 0, 0, 0, 0, 0));                   // 28 NS for the SVI (self route) -> answered
+        eth(GW, MB1, 100, 16'h86DD); ip6(128'h20010DB8_00810000_00000000_00000001, 255, 58, 32); ns(128'h20010DB8_00810000_00000000_00000001);
+                                                                                                send(1, 0, 1, NONE, D(10, 100, 0, 0, 0, 0, 0, 0));                   // 29 unicast NS (NUD) -> answered
+        eth(48'h3333FF000010, MB1, 100, 16'h86DD); ip6(128'hFF020000_00000000_00000001_FF000010, 255, 58, 32); ns(128'h20010DB8_00810000_00000000_00000010);
+                                                                           xfx = {12'd16, 1'b1}; send(1, 1, 1, FLOOD, D(3, 4000, 0, 0, 0, 0, 0, 0));                 // 30 NS for a host (local route) -> flood + punt
+        eth(48'h3333FF000001, MB1, 100, 16'h86DD); ip6(128'hFF020000_00000000_00000001_FF000001, 255, 58, 32); ns(128'h20010DB8_00810000_00000000_00000001);
+        begin : dad integer i; for (i = 0; i < 16; i = i + 1) fb[18+8+i] = 0; end             xfx = {12'd16, 1'b1}; send(1, 1, 1, FLOOD, D(3, 4000, 0, 0, 0, 0, 0, 0));   // 31 DAD (source ::) -> not answered
+        repeat (40) @(negedge clk); resp_en = 0;                                                                                        // after the decisions of 28..31
+        eth(48'hFFFFFFFFFFFF, MB1, 100, 16'h0806); arp(1, MB1, 32'hC0A8510A, SVI100);          xfx = {12'd16, 1'b1}; send(1, 1, 1, FLOOD, D(3, 4000, 0, 0, 0, 0, 0, 0));   // 32 responder off
+        repeat (40) @(negedge clk); resp_en = 1;
+        // ---- punt rate limit: bucket of 2, one token per 256 cycles (TB = 8) ----
+        plim = {16'd2, 16'd1}; @(negedge clk); while (n.tick != 8'd8) @(negedge clk); repeat (512) @(negedge clk);                            // two refills: 2 tokens, next one ~240 cycles away
+        eth(GW, MB1, 100, 16'h0800); ip4(SVI100, 64, 6, 40);                  send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));              // 33 punt (token)
+        eth(GW, MB1, 100, 16'h0800); ip4(SVI100, 64, 6, 40);                  send(1, 0, 1, NONE, D(3, 4000, 0, 0, 0, 0, 0, 0));              // 34 punt (token)
+        eth(GW, MB1, 100, 16'h0800); ip4(SVI100, 64, 6, 40);                  send(1, 0, 0, NONE, NONE);                                       // 35 bucket empty -> dropped
+        eth(48'hFFFFFFFFFFFF, MB1, 100, 16'h0806); pad(64);                   xfx = {12'd16, 1'b1}; send(1, 1, 0, FLOOD, NONE);               // 36 BUM: flood copy stays, punt copy dropped
+        repeat (40) @(negedge clk); plim = 0;
         // ---- Q side ----
         vxlan(MYIP, 4789, 24'd10100, MB1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40); send(0, 1, 0, D(6, 100, 0, 0, 0, 0, 0, 0), NONE);          // 14 decap to vlan
         vxlan(MYIP, 4789, 24'd10100, MA1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40); send(0, 0, 0, NONE, NONE);                                 // 15 split horizon
@@ -194,10 +232,12 @@ module tb_fwd;
             learn_pop = ~learn_pop; repeat (6) @(negedge clk);
             if (learn_q[63] !== 1'b0) begin nerr = nerr + 1; $display("learn FIFO not empty: %h", learn_q); end
             if (cn[8][15:8] !== 8'd0) begin nerr = nerr + 1; $display("learn drops %0d", cn[8][15:8]); end
+            if (cn[9] !== 32'd4) begin nerr = nerr + 1; $display("answered %0d (exp 4)", cn[9]); end
+            if (cn[10] !== 32'd2) begin nerr = nerr + 1; $display("rate limited %0d (exp 2)", cn[10]); end
         end
         $display("checked %0d errors %0d | N: punt %0d inject %0d flood %0d l2 %0d l3 %0d drop %0d dcp %0d miss %0d under %0d", nchk, nerr, cn[0], cn[1], cn[2], cn[3], cn[4], cn[5], cn[6], cn[7], cn[8] >> 16);
         $display("Q: punt %0d inject %0d flood %0d l2 %0d l3 %0d drop %0d dcp %0d miss %0d under %0d", cq[0], cq[1], cq[2], cq[3], cq[4], cq[5], cq[6], cq[7], cq[8] >> 16);
-        if (nerr == 0 && nchk == 41) $display("PASS"); else $display("FAIL");
+        if (nerr == 0 && nchk == 54) $display("PASS"); else $display("FAIL");
         $finish;
     end
 endmodule
