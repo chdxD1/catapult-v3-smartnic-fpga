@@ -2,7 +2,6 @@
 // Bytes are in wire order (byte i = bits [8i+7:8i]) for blocks and round keys. The round keys are not pipelined with the
 // data: every stage reads its own round-key RAM with the SA of the block arriving there (15 RAMs x 2^SAW entries x 128
 // bits, written by the host as {sa, stage}), so a block carries only its SA number. Latency: 16 cycles.
-`include "aes_sbox.v"
 module aes256_pipe #(parameter SAW = 8) (
     input  wire           clk,
     input  wire           en,                       // pipeline enable (the whole engine stalls together)
@@ -16,6 +15,7 @@ module aes256_pipe #(parameter SAW = 8) (
     output reg            ov = 1'b0,
     output reg  [127:0]   ob = 128'd0
 );
+    `include "aes_sbox.v"
     function [7:0] xt; input [7:0] a; xt = a[7] ? ({a[6:0], 1'b0} ^ 8'h1b) : {a[6:0], 1'b0}; endfunction
     function [127:0] round; input [127:0] s; input last; reg [7:0] b [0:15]; reg [7:0] r [0:15]; reg [7:0] a0, a1, a2, a3; integer i, c; begin
         for (i = 0; i < 16; i = i + 1) b[i] = aes_sbox(s[8*i +: 8]);                      // SubBytes

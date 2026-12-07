@@ -37,6 +37,8 @@ set_global_assignment -name SYSTEMVERILOG_FILE arb.v
 set_global_assignment -name SYSTEMVERILOG_FILE repl.v
 set_global_assignment -name SEARCH_PATH .
 set_global_assignment -name VERILOG_FILE crc32_256.v
+set_global_assignment -name VERILOG_FILE aes.v
+set_global_assignment -name VERILOG_FILE gcm.v
 set_global_assignment -name SDC_FILE bitw.sdc
 
 # 100 MHz oscillator U59

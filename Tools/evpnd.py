@@ -29,7 +29,7 @@ the state file bitw.py keeps, so only changed entries are written.
 
   sudo ip netns exec gw tools/evpnd.py [--my-ip IP] [--ctl-vid 4000] [--once] [--dry-run] [-v]
 """
-import argparse, importlib.util, ipaddress, os, select, socket, subprocess, sys, time
+import json, argparse, importlib.util, ipaddress, os, select, socket, subprocess, sys, time
 from pyroute2 import IPRoute
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("bitw", os.path.join(HERE, "bitw.py"))
@@ -150,7 +150,7 @@ class Mirror:
 
     def desired(self, k):
         """compute the wanted contents of every table from a kernel snapshot"""
-        want = {t: {} for t in ("vlan", "mac", "vni", "vtep", "route", "default", "route6", "default6", "nh", "flood", "sess", "acl")}
+        want = {t: {} for t in ("vlan", "mac", "vni", "vtep", "route", "default", "route6", "default6", "nh", "flood", "sess", "acl", "sa")}
         nh_keys = {}   # next hops used this round; indices stay stable across rounds (table slot 0 = punt)
         def nh(typ, vid=0, dmac=ZERO_MAC, vtep=0, vni=0):
             if typ == "punt": return 0
@@ -235,9 +235,13 @@ class Mirror:
                                 ent = dict(vtep_ip=rip, vtep_mac=k.underlay_mac(rip) or ZERO_MAC, vni=d["vni"], rmac=n[0], gre_sip=s.get("gre_src", k.my_ip), gre_dip=str(tgt)); break
                 if ent: want["sess"][str(int(sid))] = ent
                 else: k.warn.append(f"mirror session {sid}: target {tgt} not reachable through an L3VNI -> not mirrored")
+            for sid, sa in mc.get("sas", {}).items():                           # ESP SAs: {"key": 64 hex, "salt": N, "spi": N}; spi & 255 == index
+                want["sa"][str(int(sid))] = dict(key=sa["key"], salt=int(sa["salt"], 0) if isinstance(sa["salt"], str) else int(sa["salt"]), spi=int(sa["spi"], 0) if isinstance(sa["spi"], str) else int(sa["spi"]), seq=0)
             idx = 0
             for r in mc.get("rules", []):
-                if str(int(r.get("session", 0))) not in want["sess"]: continue
+                action = r.get("action", "mirror")
+                if action == "mirror" and str(int(r.get("session", 0))) not in want["sess"]: continue
+                if action == "encrypt" and str(int(r.get("sa", 0))) not in want["sa"]: continue
                 sides = ["nic", "fabric"] if r.get("from", "any") == "any" and r.get("vni") is not None else [r.get("from", "any")]
                 for side in sides:
                     vni = r.get("vni")
@@ -246,7 +250,7 @@ class Mirror:
                         if vid is None: k.warn.append(f"mirror rule: VNI {vni} has no VLAN here"); continue
                         vni = vid
                     want["acl"][str(idx)] = dict(side=side, ver={0: 0, 4: 1, 6: 2}[int(r.get("ip", 0))], src=r.get("src"), dst=r.get("dst"), proto=r.get("proto"),
-                                                 sport=r.get("sport"), dport=r.get("dport"), vni=vni, sess=int(r["session"])); idx += 1
+                                                 sport=r.get("sport"), dport=r.get("dport"), vni=vni, action=action, idx=int(r["sa"] if action == "encrypt" else r["session"])); idx += 1
         self.nh_idx = dict(nh_keys)   # forget unused next hops
         for i, v in want["vtep"].items():
             m = k.underlay_mac(v["ip"])
@@ -283,11 +287,12 @@ class Mirror:
             elif t == "default6": tb.default6(int(key), v.get("nh", 0), delete=delete)
             elif t == "sess": tb.session(int(key), **({} if delete else v), delete=delete)
             elif t == "acl": tb.acl(int(key), **({} if delete else v), delete=delete)
+            elif t == "sa": tb.sa(int(key), **({} if delete else v), delete=delete)
         # deletes first (routes before next hops, MACs before VTEPs, rules before sessions), then adds (VTEPs, next hops, sessions before their users)
-        for t in ("acl", "sess", "route", "default", "route6", "default6", "mac", "vni", "flood", "vlan", "nh", "vtep"):
+        for t in ("acl", "sess", "sa", "route", "default", "route6", "default6", "mac", "vni", "flood", "vlan", "nh", "vtep"):
             for key in list(cur[t]):
                 if key not in want[t]: chg(t, key, cur[t][key], delete=True)
-        for t in ("vtep", "nh", "flood", "vlan", "vni", "mac", "route", "default", "route6", "default6", "sess", "acl"):
+        for t in ("vtep", "nh", "flood", "vlan", "vni", "mac", "route", "default", "route6", "default6", "sess", "sa", "acl"):
             for key, v in want[t].items():
                 if key not in cur[t] or not same(cur[t][key], v):
                     try: chg(t, key, v)
@@ -320,7 +325,7 @@ def main():
         k = Kernel(ipr, a.myip, a.ctlvid, a.verbose)
         if first:
             if not a.dry:
-                tb.load({"gw_mac": k.gw_mac, "my_ip": k.my_ip, "ctl": [k.ctl_vid, 0], "punt": 1, "fwd": 1, "resp": a.resp, "punt_limit": a.plim, "mirror": 1 if a.mirror else 0}, b)
+                tb.load({"gw_mac": k.gw_mac, "my_ip": k.my_ip, "ctl": [k.ctl_vid, 0], "punt": 1, "fwd": 1, "resp": a.resp, "punt_limit": a.plim, "mirror": 1 if a.mirror else 0, "crypto": 1 if a.mirror else 0}, b)
             log(f"gateway MAC {k.gw_mac}  VTEP IP {k.my_ip}  control VLAN {k.ctl_vid} on {k.name[k.ctl]}  VRFs {k.vrf_idx}  "
                 f"L2 BDs {[(k.name[b], d['vid'], d['vni']) for b, d in k.l2.items()]}  L3VNIs {[(k.name[b], d['vni'], d['vrf']) for b, d in k.l3.items()]}")
             first = False

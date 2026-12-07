@@ -81,6 +81,7 @@ module bitw (
     wire [31:0]  tx_f [0:1], tx_pz [0:1];                                    // tx_mac of side s
     wire [31:0]  fw_l2 [0:1], fw_drop [0:1], fw_l3 [0:1], fw_dcp [0:1], fw_miss [0:1], fw_dbg [0:1], fw_resp [0:1], fw_rlim [0:1], fw_mir [0:1];   // fwd of side s
     wire [31:0]  m_in [0:1], m_drop [0:1];           // mirror FIFO of side s (read by the fabric transmitter)
+    wire [31:0]  c_etx [0:1], c_erx [0:1], c_ebad [0:1], c_eovf [0:1];   // ESP engines (fabric side only)
     wire         mv [0:1], msop [0:1], meop [0:1], merr [0:1], mrdy [0:1];
     wire [5:0]   mlb [0:1];
     wire [255:0] md [0:1];
@@ -169,12 +170,28 @@ module bitw (
         wire         ev, esop, eeop, eerr, erdy;
         wire [5:0]   elb;
         wire [255:0] ed;
+        wire         oc_esp; wire [7:0] oc_sa, oc_nh; wire [13:0] oc_p, oc_len; wire [63:0] oc_seq; wire [31:0] oc_spi, oc_salt;
         frame_edit fe (.clk(txclk[s][0]), .clr(lctl[s][17]), .iv(av), .isop(asop), .ieop(aeop), .ierr(aerr), .ilb(alb), .id(ad), .idesc(adesc[185:0]), .irdy(ardy),
                        .my_mac(48'h02CA7A000000 | (s + 1)), .rt_mac(gw_mac), .my_ip(my_ip), .ctl_vid(ctl_reg[11:0]), .ctl_pcp(ctl_reg[14:12]),
                        .tw_we(etwe), .tw_sel(etws), .tw_addr(etwa), .tw_data(etwd),
                        .ov(ev), .osop(esop), .oeop(eeop), .oerr(eerr), .olb(elb), .od(ed), .ordy(erdy),
+                       .oc_esp(oc_esp), .oc_sa(oc_sa), .oc_nh(oc_nh), .oc_p(oc_p), .oc_len(oc_len), .oc_seq(oc_seq), .oc_spi(oc_spi), .oc_salt(oc_salt),
                        .n_frames(ed_f[s]), .n_drop(ed_drop[s]), .n_encap(ed_enc[s]), .n_decap(ed_dec[s]));
-        tx_mac txm (.clk(txclk[s][0]), .iv(ev), .isop(esop), .ieop(eeop), .ierr(eerr), .ilb(elb), .id(ed), .irdy(erdy),
+        // fabric side: the ESP encryption engine sits between the editor and the transmit MAC (SA material = table 15, this clock)
+        wire         tv_, tsop, teop, terr, trdy;
+        wire [5:0]   tlb;
+        wire [255:0] td;
+        if (s == 1) begin : esptx
+            gcm_tx gtx (.clk(txclk[1][0]), .rk_we(etwe && etws == 4'd15 && etwa[4:0] < 5'd15), .rk_sa(etwa[12:5]), .rk_st(etwa[3:0]), .rk_d(etwd),
+                        .sa_we(etwe && etws == 4'd15 && etwa[4:0] >= 5'd17 && etwa[4:0] <= 5'd20), .sa_wa(etwa[12:5]), .sa_ws(etwa[2:0]), .sa_wd(etwd),
+                        .iv(ev), .isop(esop), .ieop(eeop), .ierr(eerr), .ilb(elb), .id(ed), .irdy(erdy),
+                        .ic_esp(oc_esp && ctl_reg[20]), .ic_sa(oc_sa), .ic_p(oc_p), .ic_len(oc_len), .ic_nh(oc_nh), .ic_seq(oc_seq), .ic_spi(oc_spi), .ic_salt(oc_salt),
+                        .ov(tv_), .osop(tsop), .oeop(teop), .oerr(terr), .olb(tlb), .od(td), .ordy(trdy), .n_frames(), .n_esp(c_etx[1]), .dbg());
+        end else begin : noesptx
+            assign tv_ = ev; assign tsop = esop; assign teop = eeop; assign terr = eerr; assign tlb = elb; assign td = ed; assign erdy = trdy;
+            assign c_etx[0] = 32'd0;
+        end
+        tx_mac txm (.clk(txclk[s][0]), .iv(tv_), .isop(tsop), .ieop(teop), .ierr(terr), .ilb(tlb), .id(td), .irdy(trdy),
                     .pause_req(pz_req[s]), .pause_quanta(pz_q[s]), .src_mac(48'h02CA7A000000 | (s + 1)),
                     .hold_req(hold_req[s]), .hold_quanta(hold_q[s]), .quantum_cycles(4'd2),
                     .gv(sv[s]), .gd(sd[s]), .gpop(sp[s]), .clr(lctl[s][17]), .n_frames(tx_f[s]), .n_pause(tx_pz[s]), .dbg(tx_dbg[s]));
@@ -240,9 +257,34 @@ module bitw (
         wire [5:0]   clb;
         wire [255:0] cd;
         wire [198:0] desc_x, desc_h, desc_m;
-        fwd #(.SIDE_N(s == 0)) fw (.clk(rxclk[s][0]), .clr(lctl[s][17]), .fwd_en(ctl_reg[17]), .punt_en(ctl_reg[16]), .resp_en(ctl_reg[18]), .mirror_en(ctl_reg[19]), .plim(plim[s]), .gw_mac(gw_mac), .my_ip(my_ip),
+        // fabric side: the ESP decryption engine between the receive MAC and the forwarding engine (SA material = table 15, this clock)
+        wire         xv, xsop, xeop, xerr, sb_esp, sb_ok;
+        wire [5:0]   xlb;
+        wire [255:0] xd;
+        wire [7:0]   sb_nh; wire [1:0] sb_pad; wire [7:0] sb_sa;
+        if (s == 1) begin : esprx
+            gcm_rx grx (.clk(rxclk[1][0]), .rk_we(twe && tws == 4'd15 && twa[4:0] < 5'd15), .rk_sa(twa[12:5]), .rk_st(twa[3:0]), .rk_d(twd),
+                        .sa_we(twe && tws == 4'd15 && twa[4:0] >= 5'd17), .sa_wa(twa[12:5]), .sa_ws(twa[4:0] == 5'd21 ? 3'd0 : twa[2:0]), .sa_wd(twd),
+                        .iv(fv[1] && ctl_reg[20]), .isop(fsop[1]), .ieop(feop[1]), .ierr(ferr[1]), .ilb(flb[1]), .id(fd[1]), .irdy(),
+                        .ov(xv), .osop(xsop), .oeop(xeop), .oerr(xerr), .olb(xlb), .od(xd), .sb_esp(sb_esp), .sb_ok(sb_ok), .sb_nh(sb_nh), .sb_pad(sb_pad), .sb_sa(sb_sa), .ordy(1'b1),
+                        .n_frames(), .n_esp(c_erx[1]), .n_bad(c_ebad[1]), .n_ovf(c_eovf[1]), .dbg());
+            // with the engine disabled the MAC output bypasses it
+            wire bypass = !ctl_reg[20];
+            wire fv_in = bypass ? fv[1] : xv, fsop_in = bypass ? fsop[1] : xsop, feop_in = bypass ? feop[1] : xeop, ferr_in = bypass ? ferr[1] : xerr;
+            wire [5:0] flb_in = bypass ? flb[1] : xlb; wire [255:0] fd_in = bypass ? fd[1] : xd;
+        end else begin : noesprx
+            wire fv_in = fv[0], fsop_in = fsop[0], feop_in = feop[0], ferr_in = ferr[0]; wire [5:0] flb_in = flb[0]; wire [255:0] fd_in = fd[0];
+            assign sb_esp = 1'b0; assign sb_ok = 1'b0; assign sb_nh = 8'd0; assign sb_pad = 2'd0; assign sb_sa = 8'd0;
+            assign c_erx[0] = 32'd0; assign c_ebad[0] = 32'd0; assign c_eovf[0] = 32'd0;
+        end
+        wire         fv_i = (s == 1) ? esprx.fv_in : noesprx.fv_in;
+        wire         fsop_i = (s == 1) ? esprx.fsop_in : noesprx.fsop_in, feop_i = (s == 1) ? esprx.feop_in : noesprx.feop_in, ferr_i = (s == 1) ? esprx.ferr_in : noesprx.ferr_in;
+        wire [5:0]   flb_i = (s == 1) ? esprx.flb_in : noesprx.flb_in;
+        wire [255:0] fd_i = (s == 1) ? esprx.fd_in : noesprx.fd_in;
+        fwd #(.SIDE_N(s == 0)) fw (.clk(rxclk[s][0]), .clr(lctl[s][17]), .fwd_en(ctl_reg[17]), .punt_en(ctl_reg[16]), .resp_en(ctl_reg[18]), .mirror_en(ctl_reg[19]), .crypto_en(ctl_reg[20]),
+                 .isb_esp(sb_esp && sb_ok), .isb_nh(sb_nh), .isb_pad(sb_pad), .plim(plim[s]), .gw_mac(gw_mac), .my_ip(my_ip),
                  .ctl_vid(ctl_reg[11:0]), .ctl_pcp(ctl_reg[14:12]), .tw_we(twe), .tw_sel(tws), .tw_addr(twa), .tw_data(twd),
-                 .iv(fv[s]), .isop(fsop[s]), .ieop(feop[s]), .ierr(ferr[s]), .ilb(flb[s]), .id(fd[s]),
+                 .iv(fv_i), .isop(fsop_i), .ieop(feop_i), .ierr(ferr_i), .ilb(flb_i), .id(fd_i),
                  .ov(cv), .osop(csop), .oeop(ceop), .oerr(cerr), .olb(clb), .od(cd), .en_x(en_x), .en_h(en_h), .desc_x(desc_x), .desc_h(desc_h), .en_m(en_m), .desc_m(desc_m),
                  .act_addr(act_addr[7:0]), .act_cap(act_ctl[0]), .learn_pop(act_ctl[1]), .act_q(fw_actq[s]), .learn_q(fw_learn[s]),
                  .n_punt(cl_punt[s]), .n_inject(cl_inject[s]), .n_flood(cl_flood[s]), .n_l2(fw_l2[s]), .n_l3(fw_l3[s]), .n_drop(fw_drop[s]), .n_dcp(fw_dcp[s]), .n_miss(fw_miss[s]),
@@ -317,7 +359,7 @@ module bitw (
         .nfin_export (f_in[0]), .nfdrop_export (f_drop[0]), .nflvl_export (f_lvl[0]), .nfout_export (f_out[0]), .ntxf_export (tx_f[0]), .ntxpz_export (tx_pz[0]), .ntxg_export (n_txg[0]),
         .nfl2_export (fw_l2[0]), .nfdrp_export (fw_drop[0]), .nfl3_export (fw_l3[0]), .nfdcp_export (fw_dcp[0]), .nfmiss_export (fw_miss[0]),
         .ntxdbg_export (tx_dbg[0]), .nffdbg_export (ff_dbg[0]), .npunt_export (cl_punt[0]), .ninject_export (cl_inject[0]), .nflood_export (cl_flood[0]),
-        .nef_export (ed_f[0]), .nedrop_export (ed_drop[0]), .neenc_export (ed_enc[0]), .nedec_export (ed_dec[0]), .nfdbg_export (fw_dbg[0]), .nrcop_export (rp_cop[0]), .nrdrop_export (rp_drop[0]), .nresp_export (fw_resp[0]), .nrlim_export (fw_rlim[0]), .nmir_export (fw_mir[0]), .nmin_export (m_in[0]), .nmdrop_export (m_drop[0]),
+        .nef_export (ed_f[0]), .nedrop_export (ed_drop[0]), .neenc_export (ed_enc[0]), .nedec_export (ed_dec[0]), .nfdbg_export (fw_dbg[0]), .nrcop_export (rp_cop[0]), .nrdrop_export (rp_drop[0]), .nresp_export (fw_resp[0]), .nrlim_export (fw_rlim[0]), .nmir_export (fw_mir[0]), .nmin_export (m_in[0]), .nmdrop_export (m_drop[0]), .netx_export (c_etx[0]), .nerx_export (c_erx[0]), .nebad_export (c_ebad[0]), .neovf_export (c_eovf[0]),
         // side Q registers
         .qlctl_export (lctl[1]), .qlstat_export (lstat[1]),
         .qfreq0_export (freq[1][0]), .qfreq1_export (freq[1][1]), .qfreq2_export (freq[1][2]), .qfreq3_export (freq[1][3]),
@@ -329,7 +371,7 @@ module bitw (
         .qfin_export (f_in[1]), .qfdrop_export (f_drop[1]), .qflvl_export (f_lvl[1]), .qfout_export (f_out[1]), .qtxf_export (tx_f[1]), .qtxpz_export (tx_pz[1]), .qtxg_export (n_txg[1]),
         .qfl2_export (fw_l2[1]), .qfdrp_export (fw_drop[1]), .qfl3_export (fw_l3[1]), .qfdcp_export (fw_dcp[1]), .qfmiss_export (fw_miss[1]),
         .qtxdbg_export (tx_dbg[1]), .qffdbg_export (ff_dbg[1]), .qpunt_export (cl_punt[1]), .qinject_export (cl_inject[1]), .qflood_export (cl_flood[1]),
-        .qef_export (ed_f[1]), .qedrop_export (ed_drop[1]), .qeenc_export (ed_enc[1]), .qedec_export (ed_dec[1]), .qfdbg_export (fw_dbg[1]), .qrcop_export (rp_cop[1]), .qrdrop_export (rp_drop[1]), .qresp_export (fw_resp[1]), .qrlim_export (fw_rlim[1]), .qmir_export (fw_mir[1]), .qmin_export (m_in[1]), .qmdrop_export (m_drop[1]),
+        .qef_export (ed_f[1]), .qedrop_export (ed_drop[1]), .qeenc_export (ed_enc[1]), .qedec_export (ed_dec[1]), .qfdbg_export (fw_dbg[1]), .qrcop_export (rp_cop[1]), .qrdrop_export (rp_drop[1]), .qresp_export (fw_resp[1]), .qrlim_export (fw_rlim[1]), .qmir_export (fw_mir[1]), .qmin_export (m_in[1]), .qmdrop_export (m_drop[1]), .qetx_export (c_etx[1]), .qerx_export (c_erx[1]), .qebad_export (c_ebad[1]), .qeovf_export (c_eovf[1]),
         // capture RAMs
         .capn0_clk2_clk (rxclk[0][0]), .capn0_reset2_reset (1'b0), .capn0_reset2_reset_req (1'b0), .capn0_s2_address (cap_addr[0][0]), .capn0_s2_chipselect (cap_wr[0][0]), .capn0_s2_clken (1'b1), .capn0_s2_write (cap_wr[0][0]), .capn0_s2_writedata (cap_data[0][0]), .capn0_s2_byteenable (16'hFFFF), .capn0_s2_readdata (),
         .capn1_clk2_clk (rxclk[0][1]), .capn1_reset2_reset (1'b0), .capn1_reset2_reset_req (1'b0), .capn1_s2_address (cap_addr[0][1]), .capn1_s2_chipselect (cap_wr[0][1]), .capn1_s2_clken (1'b1), .capn1_s2_write (cap_wr[0][1]), .capn1_s2_writedata (cap_data[0][1]), .capn1_s2_byteenable (16'hFFFF), .capn1_s2_readdata (),

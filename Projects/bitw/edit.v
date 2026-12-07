@@ -10,6 +10,13 @@
 //   8 route into an L3VNI: same rewrite, no tag, then VXLAN encap (vni, rip, rmac)
 //   10 answer the ARP request / neighbour solicitation in the frame: ARP reply (sender rt_mac / requested IP) or neighbour
 //      advertisement (from the target, R+S+O, target link-layer option) to the requester; nothing of the input is kept
+//   ESP (RFC 4106 transport mode inside the L3VNI): action 8 with vid[11] set (vid[7:0] = SA) inserts the ESP header {SPI,
+//      seq} and the 8-byte IV (= 64-bit seq) after the inner IP header, sets protocol 50 and the IP length for trailer and ICV,
+//      and hands the encryption engine behind the editor its command with the first output word (oc_*: SA, plaintext offset,
+//      frame length, next header, seq, SPI, salt); the per-SA {salt, spi, seq} live in table 15 item 16, seq increments here.
+//      Actions 6, 7, 9 with the pop fields set ({pop, nh[7:0], pad[1:0]} in dmac[10:0], for 7 in rip[10:0]) remove the 16
+//      bytes after the inner IP header and the pad+2 trailer bytes (the ICV was already stripped by the decryption engine),
+//      restore the protocol and fix the length and checksum.
 //   11 mirror: VXLAN (session's VTEP, mirror L3VNI) + Ethernet (session's router MAC, from rt_mac) + IPv4 (session's GRE
 //      addresses, proto 47) + GRE 0x6558 in front of the frame (dcp: in front of the decapsulated inner frame). The session
 //      (descriptor vid[3:0]) comes from table 14: word 0 {GRE dst IP[127:96], GRE src IP[95:64], VTEP IP[63:32], VNI[31:8]},
@@ -36,6 +43,11 @@ module frame_edit (
     output reg  [5:0]   olb = 6'd0,
     output reg  [255:0] od = 256'd0,
     input  wire         ordy,
+    output reg          oc_esp = 1'b0,              // command for the encryption engine, valid with the first output word
+    output reg  [7:0]   oc_sa = 8'd0, oc_nh = 8'd0,
+    output reg  [13:0]  oc_p = 14'd0, oc_len = 14'd0,
+    output reg  [63:0]  oc_seq = 64'd0,
+    output reg  [31:0]  oc_spi = 32'd0, oc_salt = 32'd0,
     output wire [31:0]  n_frames, n_drop, n_encap, n_decap
 );
     // ---------------- descriptor ----------------
@@ -100,12 +112,25 @@ module frame_edit (
     wire         tag0 = (buf0[8*12 +: 16] == 16'h0081);
     wire [31:0]  tag  = {vid[7:0], pcp, 1'b0, vid[11:8], 8'h00, 8'h81};
     wire [31:0]  ctag = {ctl_vid[7:0], ctl_pcp, 1'b0, ctl_vid[11:8], 8'h00, 8'h81};
-    wire [7:0]   l3_off = dcp ? 8'd64 : (tag0 ? 8'd18 : 8'd14);     // input offset of the IP header for routing actions
+    // ESP: encrypt (act 8, vid[11]) / pop (acts 6, 7, 9 with the pop fields set)
+    wire         enc = (act == 4'd8) && vid[11];
+    wire [10:0]  popf = (act == 4'd7) ? rip[10:0] : dmac[10:0];
+    wire         pop = (act == 4'd6 || act == 4'd7 || act == 4'd9) && popf[10];
+    wire [7:0]   pnh = popf[9:2]; wire [1:0] ppad = popf[1:0];
+    wire [127:0] q_esa;                              // per-SA {salt[127:96], spi[95:64], seq[63:0]}, read with the frame's SA from its start
+    wire         esa_wb;                             // seq write-back
+    reg  [31:0]  esalt_r = 0, espi_r = 0; reg [63:0] eseq_r = 0;
+    wire         esa_hw = tw_we && tw_sel == 4'd15 && tw_addr[4:0] == 5'd16;
+    sdp_ram #(128, 8) r_esa (.clk(clk), .we(esa_hw || esa_wb), .waddr(esa_hw ? tw_addr[12:5] : vid[7:0]), .wdata(esa_hw ? tw_data : {esalt_r, espi_r, eseq_r + 64'd1}), .raddr(vid[7:0]), .q(q_esa));
+    wire [7:0]   l3_off = (dcp || pop) ? 8'd64 : (tag0 ? 8'd18 : 8'd14);     // input offset of the IP header for routing actions
     wire [15:0]  etype  = H[8*(l3_off - 8'd2) +: 16];
     wire         is_v6  = (etype == 16'hDD86);
     wire [319:0] iph_in = H[8*l3_off +: 320];
     wire [7:0]   iplen = is_v6 ? 8'd40 : 8'd20;
-    wire [2:0]   need_words = (act <= 4'd5 || act == 4'd11) ? 3'd1 : (act == 4'd6 || act == 4'd9) ? 3'd2 : (act == 4'd10) ? (is_v6 ? 3'd3 : 3'd2) : dcp ? (is_v6 ? 3'd4 : 3'd3) : 3'd2;
+    wire [2:0]   need_words = pop ? 3'd4 : (act <= 4'd5 || act == 4'd11) ? 3'd1 : (act == 4'd6 || act == 4'd9) ? 3'd2 : (act == 4'd10) ? (is_v6 ? 3'd3 : 3'd2) : dcp ? (is_v6 ? 3'd4 : 3'd3) : 3'd2;
+    wire [15:0]  pay = in_len - {8'd0, l3_off} - {8'd0, iplen};                       // bytes after the IP header
+    wire [1:0]   epad = 2'd0 - (pay[1:0] + 2'd2);                                      // ESP pad so that payload + pad + 2 is a multiple of 4
+    wire [15:0]  esp_extra = {14'd0, epad} + 16'd34;                                   // ESP header + IV, trailer, ICV
     // mirror session table, read by the descriptor's session from the frame start on (q valid from H1)
     wire [127:0] q_s0, q_s1;
     sdp_ram #(128, 4) r_s0 (.clk(clk), .we(tw_we && tw_sel == 4'd14 && !tw_addr[0]), .waddr(tw_addr[4:1]), .wdata(tw_data), .raddr(vid[3:0]), .q(q_s0));
@@ -118,11 +143,12 @@ module frame_edit (
     reg          h1 = 1'b0, h2 = 1'b0, h2b = 1'b0, h3 = 1'b0;
     reg          tag0_r = 0, v6_r = 0; reg [7:0] l3_r = 0, iplen_r = 0; reg [15:0] etype_r = 0; reg [319:0] iph_r = 0;
     reg  [127:0] ns_tgt_r = 0;                       // ICMPv6 target of a neighbour solicitation (IP header + 48)
-    reg  [15:0]  inner_len_r = 0;
+    reg  [15:0]  inner_len_r = 0, esp_extra_r = 0; reg [15:0] ietype_r = 0; reg [7:0] onh_r = 0;
     reg  [95:0]  eth_r = 0, inner_macs_r = 0;
-    wire [15:0]  inner_len = (act == 4'd5) ? in_len - (tag0 ? 16'd4 : 16'd0) : (act == 4'd11) ? in_len - (dcp ? 16'd50 : 16'd0) + 16'd38 : in_len - {8'd0, l3_off} + 16'd14;
+    wire [15:0]  inner_len = (act == 4'd5) ? in_len - (tag0 ? 16'd4 : 16'd0) : (act == 4'd11) ? in_len - (dcp ? 16'd50 : 16'd0) + 16'd38 : in_len - {8'd0, l3_off} + 16'd14 + (enc ? esp_extra : 16'd0);
     // H2 (+ H2b for the neighbour advertisement checksum: partial sums, then their total, folded in H3)
-    reg  [15:0]  ip_len_r = 0, udp_len_r = 0; reg [19:0] csum1_r = 0; reg [16:0] ck1_r = 0; reg [319:0] iph_out_r = 0;
+    reg  [15:0]  ip_len_r = 0, udp_len_r = 0; reg [19:0] csum1_r = 0; reg [19:0] hsum_r = 0; reg [319:0] iph_out_r = 0;
+    function [19:0] hsum; input [319:0] h; integer i; begin hsum = 20'd0; for (i = 0; i < 10; i = i + 1) if (i != 5) hsum = hsum + {h[16*i +: 8], h[16*i+8 +: 8]}; end endfunction   // IPv4 header words, checksum field excluded
     reg  [19:0]  s_tgt_r = 0, s_src_r = 0; reg [20:0] tot_r = 0;
     reg  [19:0]  csumg1_r = 0; reg [15:0] totg_r = 0; reg [31:0] gsip_r = 0, gdip_r = 0; reg [47:0] rmac_g_r = 0;   // GRE carrier (act 11)
     function [19:0] sum8w; input [127:0] f; integer i; begin sum8w = 20'd0; for (i = 0; i < 8; i = i + 1) sum8w = sum8w + {f[16*i +: 8], f[16*i+8 +: 8]}; end endfunction
@@ -148,15 +174,35 @@ module frame_edit (
     wire [95:0]  rt_macs = {rt_mac_w, dmac[7:0], dmac[15:8], dmac[23:16], dmac[31:24], dmac[39:32], dmac[47:40]};
     // ARP reply / neighbour advertisement to the requester (its source MAC), from rt_mac
     wire [95:0]  rp_macs = {rt_mac_w, eth_r[95:48]};
+    reg  [319:0] iph_mod; reg [15:0] ipl4, ipl6;
+    always @* begin
+        iph_mod = iph_r;
+        if (act == 4'd7 || act == 4'd8) begin if (v6_r) iph_mod[8*7 +: 8] = iph_r[8*7 +: 8] - 8'd1; else iph_mod[8*8 +: 8] = iph_r[8*8 +: 8] - 8'd1; end
+        ipl4 = {iph_r[8*2 +: 8], iph_r[8*3 +: 8]}; ipl6 = {iph_r[8*4 +: 8], iph_r[8*5 +: 8]};
+        if (enc) begin
+            ipl4 = ipl4 + esp_extra_r; ipl6 = ipl6 + esp_extra_r;
+            if (v6_r) iph_mod[8*6 +: 8] = 8'd50; else iph_mod[8*9 +: 8] = 8'd50;
+        end
+        if (pop) begin
+            ipl4 = ipl4 - 16'd34 - {14'd0, ppad}; ipl6 = ipl6 - 16'd34 - {14'd0, ppad};
+            if (v6_r) iph_mod[8*6 +: 8] = pnh; else iph_mod[8*9 +: 8] = pnh;
+        end
+        if (v6_r) begin iph_mod[8*4 +: 8] = ipl6[15:8]; iph_mod[8*5 +: 8] = ipl6[7:0]; end
+        else begin iph_mod[8*2 +: 8] = ipl4[15:8]; iph_mod[8*3 +: 8] = ipl4[7:0]; end
+    end
     wire [223:0] arp_body = {iph_r[8*14 +: 32], iph_r[8*8 +: 48], iph_r[8*24 +: 32], rt_mac_w, 8'h02, 8'h00, 8'h04, 8'h06, 8'h00, 8'h08, 8'h01, 8'h00};   // tpa=spa tha=sha spa=tpa sha=rt_mac, reply
     wire [16:0]  naf = {1'b0, tot_r[15:0]} + {12'd0, tot_r[20:16]};
     wire [15:0]  na_csum = ~(naf[15:0] + {15'd0, naf[16]});
     wire [575:0] na_body = {rt_mac_w, 8'h01, 8'h02, ns_tgt_r, 8'h00, 8'h00, 8'h00, 8'hE0, na_csum[7:0], na_csum[15:8], 8'h00, 8'h88,              // ICMPv6 NA, R+S+O, option 2
                             iph_r[8*8 +: 128], ns_tgt_r, 8'hFF, 8'h3A, 8'h20, 8'h00, 8'h00, 8'h00, 8'h00, 8'h60};                                   // IPv6: dst = solicitor, src = target, hop limit 255
     wire         l3_tagged = (vid != 12'd0);
-    wire [15:0]  ck_out = ck1_r[15:0] + ck1_r[16];
-    reg  [319:0] iph_fin;                            // routed IP header with the IPv4 checksum patched
+    wire [16:0]  hf = {1'b0, hsum_r[15:0]} + {13'd0, hsum_r[19:16]};
+    wire [15:0]  ck_out = ~(hf[15:0] + {15'd0, hf[16]});
+    reg  [319:0] iph_fin;                            // modified IP header with the IPv4 checksum recomputed
     always @* begin iph_fin = iph_out_r; if (!v6_r) begin iph_fin[8*10 +: 8] = ck_out[15:8]; iph_fin[8*11 +: 8] = ck_out[7:0]; end end
+    wire [127:0] esp_hdr = {eseq_r[7:0], eseq_r[15:8], eseq_r[23:16], eseq_r[31:24], eseq_r[39:32], eseq_r[47:40], eseq_r[55:48], eseq_r[63:56],   // IV = seq (8 bytes)
+                            eseq_r[7:0], eseq_r[15:8], eseq_r[23:16], eseq_r[31:24], espi_r[7:0], espi_r[15:8], espi_r[23:16], espi_r[31:24]};     // seq32, SPI
+    wire [7:0]   k_pop = pop ? 8'd16 : 8'd0;         // ESP header + IV skipped on the pop paths
     reg  [1023:0] n_A; reg [7:0] n_alen, n_k;
     always @* begin
         n_A = 1024'd0; n_alen = 8'd0; n_k = 8'd0;
@@ -165,14 +211,20 @@ module frame_edit (
             4'd3: begin n_A = {928'd0, tag, eth_r}; n_alen = 8'd16; n_k = 8'd12; end
             4'd4: begin n_A = {928'd0, eth_r}; n_alen = 8'd12; n_k = tag0_r ? 8'd16 : 8'd12; end
             4'd5: begin n_A = {528'd0, eth_r, vxh}; n_alen = 8'd62; n_k = tag0_r ? 8'd16 : 8'd12; end
-            4'd6: begin n_A = {896'd0, tag, inner_macs_r}; n_alen = 8'd16; n_k = 8'd62; end
-            4'd9: begin n_A = {864'd0, tag, ctag, inner_macs_r}; n_alen = 8'd20; n_k = 8'd62; end
+            4'd6: if (!pop) begin n_A = {896'd0, tag, inner_macs_r}; n_alen = 8'd16; n_k = 8'd62; end
+                  else if (v6_r) begin n_A = {560'd0, iph_fin, ietype_r, tag, inner_macs_r}; n_alen = 8'd58; n_k = 8'd120; end
+                  else           begin n_A = {720'd0, iph_fin[159:0], ietype_r, tag, inner_macs_r}; n_alen = 8'd38; n_k = 8'd100; end
+            4'd9: if (!pop) begin n_A = {864'd0, tag, ctag, inner_macs_r}; n_alen = 8'd20; n_k = 8'd62; end
+                  else if (v6_r) begin n_A = {528'd0, iph_fin, ietype_r, tag, ctag, inner_macs_r}; n_alen = 8'd62; n_k = 8'd120; end
+                  else           begin n_A = {688'd0, iph_fin[159:0], ietype_r, tag, ctag, inner_macs_r}; n_alen = 8'd42; n_k = 8'd100; end
             4'd7: begin
                 if (l3_tagged) begin n_A = {560'd0, iph_fin, etype_r, tag, rt_macs}; n_alen = 8'd18 + iplen_r; end
                 else           begin n_A = {592'd0, iph_fin, etype_r, rt_macs};      n_alen = 8'd14 + iplen_r; end
-                n_k = l3_r + iplen_r;
+                n_k = l3_r + iplen_r + k_pop;
             end
-            4'd8: begin n_A = {192'd0, iph_fin, etype_r, rt_macs, vxh}; n_alen = 8'd64 + iplen_r; n_k = l3_r + iplen_r; end
+            4'd8: if (!enc) begin n_A = {192'd0, iph_fin, etype_r, rt_macs, vxh}; n_alen = 8'd64 + iplen_r; n_k = l3_r + iplen_r; end
+                  else if (v6_r) begin n_A = {64'd0, esp_hdr, iph_fin, etype_r, rt_macs, vxh}; n_alen = 8'd120; n_k = l3_r + 8'd40; end
+                  else           begin n_A = {224'd0, esp_hdr, iph_fin[159:0], etype_r, rt_macs, vxh}; n_alen = 8'd100; n_k = l3_r + 8'd20; end
             4'd11: begin n_A = {320'd0, gre, iph_g, eth_g, vxh}; n_alen = 8'd88; n_k = dcp ? 8'd50 : 8'd0; end
             4'd10: begin
                 if (v6_r) begin
@@ -186,7 +238,7 @@ module frame_edit (
             default: ;
         endcase
     end
-    wire [16:0]  n_out_len = (act == 4'd10) ? {9'd0, n_alen} : {9'd0, n_alen} + {1'b0, in_len} - {9'd0, n_k};   // the answer is A alone
+    wire [16:0]  n_out_len = (act == 4'd10) ? {9'd0, n_alen} : {9'd0, n_alen} + {1'b0, in_len} - {9'd0, n_k} - (pop ? {15'd0, ppad} + 17'd2 : 17'd0);   // the answer is A alone; pop drops the trailer
     wire signed [17:0] n_b_lo = (act == 4'd10) ? -18'sd4096 : $signed({10'd0, n_k}) - $signed({10'd0, n_alen});    // no input byte is ever needed
     wire signed [17:0] b_lo_n = b_lo + 18'sd32;
     // ---------------- control ----------------
@@ -217,6 +269,8 @@ module frame_edit (
         if (h1 && !start) begin
             tag0_r <= tag0; v6_r <= is_v6; l3_r <= l3_off; iplen_r <= iplen; etype_r <= etype; iph_r <= iph_in; inner_len_r <= inner_len;
             eth_r <= buf0[95:0]; inner_macs_r <= H[8*50 +: 96]; ns_tgt_r <= H[8*(l3_off + 8'd48) +: 128];
+            esp_extra_r <= esp_extra; ietype_r <= H[8*62 +: 16]; onh_r <= is_v6 ? iph_in[8*6 +: 8] : iph_in[8*9 +: 8];
+            esalt_r <= q_esa[127:96]; espi_r <= q_esa[95:64]; eseq_r <= q_esa[63:0];
         end
         h2 <= h1 && active && !a_ready && !start;
         if (h2 && !start) begin
@@ -228,13 +282,10 @@ module frame_edit (
                 totg_r <= inner_len_r - 16'd14;
                 csumg1_r <= 20'h4500 + (inner_len_r - 16'd14) + 20'h4000 + 20'h402F + s_gsip[31:16] + s_gsip[15:0] + s_gdip[31:16] + s_gdip[15:0];
             end
-            ck1_r <= {iph_r[8*10 +: 8], iph_r[8*11 +: 8]} + 17'h0100;
-            iph_out_r <= iph_r;
-            if (v6_r) iph_out_r[8*7 +: 8] <= iph_r[8*7 +: 8] - 8'd1;
-            else iph_out_r[8*8 +: 8] <= iph_r[8*8 +: 8] - 8'd1;
+            iph_out_r <= iph_mod;
         end
         h2b <= h2 && active && !a_ready && !start;
-        if (h2b && !start) tot_r <= {s_tgt_r, 1'b0} + {1'b0, s_src_r} + {1'b0, s_mc};              // the target is in the pseudo header and the body
+        if (h2b && !start) begin tot_r <= {s_tgt_r, 1'b0} + {1'b0, s_src_r} + {1'b0, s_mc}; hsum_r <= hsum(iph_out_r); end   // the target is in the pseudo header and the body
         h3 <= h2b && active && !a_ready && !start;
         if (h3 && !start) begin
             A <= n_A; alen <= n_alen; kskip <= n_k; a_ready <= 1'b1;
@@ -243,6 +294,9 @@ module frame_edit (
         end
         if (fire) begin
             ov <= 1'b1; osop <= (out_pos == 16'd0); oeop <= is_last; olb <= is_last ? last_lb : 6'd32; od <= outw; oerr <= in_err;
+            if (out_pos == 16'd0) begin
+                oc_esp <= enc; oc_sa <= vid[7:0]; oc_p <= 14'd80 + {6'd0, iplen_r}; oc_len <= out_len[13:0]; oc_nh <= onh_r; oc_seq <= eseq_r; oc_spi <= espi_r; oc_salt <= esalt_r;
+            end
             out_pos <= out_pos + 16'd32; b_lo <= b_lo_n; w_hi <= (b_lo_n + 18'sd31) >>> 5;
             is_last <= (out_pos + 16'd64 >= out_len); amask <= mask_at(out_pos + 16'd32, alen);
             if (base_adv) in_base <= w_lo[15:0];
@@ -256,5 +310,6 @@ module frame_edit (
         if (start) begin h1 <= 1'b0; h2 <= 1'b0; h2b <= 1'b0; h3 <= 1'b0; end
         if (sync_clr[1] ^ sync_clr[2]) begin cf <= 0; cd <= 0; ce <= 0; cx <= 0; end
     end
+    assign esa_wb = fire && (out_pos == 16'd0) && enc;    // the SA's sequence number advances with every encrypted frame
     assign n_frames = cf; assign n_drop = cd; assign n_encap = ce; assign n_decap = cx;
 endmodule

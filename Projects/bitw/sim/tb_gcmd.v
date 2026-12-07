@@ -11,7 +11,7 @@ module tb_gcmd;
     gcm_rx #(.SAW(6)) g (.clk(clk), .rk_we(rk_we), .rk_sa(rk_sa), .rk_st(rk_st), .rk_d(rk_d), .sa_we(sa_we), .sa_wa(sa_wa), .sa_ws(sa_ws), .sa_wd(sa_wd),
                          .iv(iv), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id), .irdy(irdy),
                          .ov(ov), .osop(osop), .oeop(oeop), .oerr(oerr), .olb(olb), .od(od), .sb_esp(sb_esp), .sb_ok(sb_ok), .sb_nh(sb_nh), .sb_pad(sb_pad), .sb_sa(sb_sa), .ordy(ordy),
-                         .n_frames(nf), .n_esp(ne), .n_bad(nb), .dbg(dbg));
+                         .n_frames(nf), .n_esp(ne), .n_bad(nb), .n_ovf(), .dbg(dbg));
     always @(negedge clk) ordy = ($random & 3) != 0;
     function [127:0] bswap; input [127:0] x; integer i; begin for (i = 0; i < 16; i = i + 1) bswap[8*i +: 8] = x[8*(15-i) +: 8]; end endfunction
     reg [7:0] eb [0:131071]; integer eb_w = 0, eb_r = 0;

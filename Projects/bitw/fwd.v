@@ -35,10 +35,17 @@
 // wraps it in VXLAN + Ethernet + IPv4 + GRE to the session's target. Table 13 (6 words per rule, index {rule, word}):
 //   0 src IP value  1 src IP mask  2 dst IP value  3 dst IP mask
 //   4 {proto value[127:120], proto mask[119:112], sport value[111:96], mask[95:80], dport value[79:64], mask[63:48], VNI value[47:24], VNI mask[23:0]}
-//   5 {[0] valid, [1] match frames from the NIC, [2] from the fabric, [5:4] IP version (0 any, 1 v4, 2 v6), [11:8] session}
+//   5 {[0] valid, [1] match frames from the NIC, [2] from the fabric, [5:4] IP version (0 any, 1 v4, 2 v6), [23:16] index, [25:24] action}
+//   action 0 = mirror (index = session), 1 = encrypt (index = SA; crypto_en): a frame routed into an L3VNI (act 8) gets
+//   vid[11] set and the SA in vid[7:0], the editor then inserts ESP and the encryption engine behind it does the rest.
+// Fabric side: the decryption engine ahead of this engine reports with the eop word that the frame was ESP (isb_*); the
+// next header and pad length go into the descriptor's pop fields (dmac[10:0] for acts 6/9, rip[10:0] for act 7) at the end.
 module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16, NR = 16) (
     input  wire         clk, clr,
-    input  wire         fwd_en, punt_en, resp_en, mirror_en,
+    input  wire         fwd_en, punt_en, resp_en, mirror_en, crypto_en,
+    input  wire         isb_esp,                    // with ieop: the frame carried ESP and was decrypted
+    input  wire [7:0]   isb_nh,
+    input  wire [1:0]   isb_pad,
     input  wire [31:0]  plim,
     input  wire [47:0]  gw_mac,
     input  wire [31:0]  my_ip,
@@ -141,7 +148,7 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16, NR = 16) (
     reg  [7:0]   r_pv [0:NR-1], r_pm [0:NR-1];
     reg  [15:0]  r_spv [0:NR-1], r_spm [0:NR-1], r_dpv [0:NR-1], r_dpm [0:NR-1];
     reg  [23:0]  r_vv [0:NR-1], r_vm [0:NR-1];
-    reg  [11:0]  r_fl [0:NR-1];                                   // {sess[11:8], 2'b0, ver[5:4], 1'b0, from fabric[2], from NIC[1], valid[0]}
+    reg  [25:0]  r_fl [0:NR-1];                                   // {action[25:24], idx[23:16], 4'b0, 2'b0, ver[5:4], 1'b0, from fabric[2], from NIC[1], valid[0]}
     reg  [6:0]   r_m [0:NR-1];                                    // P1: per-field matches {hdr, vni, dp, sp, pr, dip, sip}
     integer r;
     initial for (r = 0; r < NR; r = r + 1) begin r_sv[r] = 0; r_sm[r] = 0; r_dv[r] = 0; r_dm[r] = 0; r_pv[r] = 0; r_pm[r] = 0; r_spv[r] = 0; r_spm[r] = 0; r_dpv[r] = 0; r_dpm[r] = 0; r_vv[r] = 0; r_vm[r] = 0; r_fl[r] = 0; r_m[r] = 0; end
@@ -151,7 +158,7 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16, NR = 16) (
             3'd0: r_sv[tw_addr[7:3]] <= tw_data;  3'd1: r_sm[tw_addr[7:3]] <= tw_data;  3'd2: r_dv[tw_addr[7:3]] <= tw_data;  3'd3: r_dm[tw_addr[7:3]] <= tw_data;
             3'd4: begin r_pv[tw_addr[7:3]] <= tw_data[127:120]; r_pm[tw_addr[7:3]] <= tw_data[119:112]; r_spv[tw_addr[7:3]] <= tw_data[111:96]; r_spm[tw_addr[7:3]] <= tw_data[95:80];
                         r_dpv[tw_addr[7:3]] <= tw_data[79:64]; r_dpm[tw_addr[7:3]] <= tw_data[63:48]; r_vv[tw_addr[7:3]] <= tw_data[47:24]; r_vm[tw_addr[7:3]] <= tw_data[23:0]; end
-            3'd5: r_fl[tw_addr[7:3]] <= tw_data[11:0];
+            3'd5: r_fl[tw_addr[7:3]] <= tw_data[25:0];
             default: ;
         endcase
         for (r = 0; r < NR; r = r + 1)
@@ -159,10 +166,10 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16, NR = 16) (
                        ((ak_vni ^ r_vv[r]) & r_vm[r]) == 24'd0, ((ak_dp ^ r_dpv[r]) & r_dpm[r]) == 16'd0, ((ak_sp ^ r_spv[r]) & r_spm[r]) == 16'd0,
                        ((ak_pr ^ r_pv[r]) & r_pm[r]) == 8'd0, ((ak_dip ^ r_dv[r]) & r_dm[r]) == 128'd0, ((ak_sip ^ r_sv[r]) & r_sm[r]) == 128'd0};
     end
-    reg        acl_hit2 = 0; reg [3:0] acl_sess2 = 0;              // P2
+    reg        acl_hit2 = 0; reg [1:0] acl_act2 = 0; reg [7:0] acl_idx2 = 0;   // P2
     always @(posedge clk) begin
-        acl_hit2 <= 1'b0; acl_sess2 <= 4'd0;
-        for (r = NR - 1; r >= 0; r = r - 1) if (&r_m[r]) begin acl_hit2 <= 1'b1; acl_sess2 <= r_fl[r][11:8]; end   // lowest rule wins
+        acl_hit2 <= 1'b0; acl_act2 <= 2'd0; acl_idx2 <= 8'd0;
+        for (r = NR - 1; r >= 0; r = r - 1) if (&r_m[r]) begin acl_hit2 <= 1'b1; acl_act2 <= r_fl[r][25:24]; acl_idx2 <= r_fl[r][23:16]; end   // lowest rule wins
     end
     // context carried to the decision stage
     localparam CW = 1+1+12+3+1+1+8+32+1+1+1+24+48+1+1+8+32 + 2 + 48+48+32 + 1+128+128+1+128;
@@ -192,9 +199,9 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16, NR = 16) (
         for (k = 1; k <= NP; k = k + 1) pv[k] <= pv[k-1];
         for (k = 2; k <= NP; k = k + 1) pc[k] <= pc[k-1];
     end
-    `NOSR reg [4:0] acl_p [3:NP];                                   // {hit, sess} from P2 to the decision
-    initial for (k = 3; k <= NP; k = k + 1) acl_p[k] = 5'd0;
-    always @(posedge clk) begin acl_p[3] <= {acl_hit2, acl_sess2}; for (k = 4; k <= NP; k = k + 1) acl_p[k] <= acl_p[k-1]; end
+    `NOSR reg [10:0] acl_p [3:NP];                                  // {hit, action, idx} from P2 to the decision
+    initial for (k = 3; k <= NP; k = k + 1) acl_p[k] = 11'd0;
+    always @(posedge clk) begin acl_p[3] <= {acl_hit2, acl_act2, acl_idx2}; for (k = 4; k <= NP; k = k + 1) acl_p[k] <= acl_p[k-1]; end
     // context field accessors
     `define C_BCAST(c)  c[CW-1]
     `define C_TAG0(c)   c[CW-2]
@@ -542,14 +549,25 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16, NR = 16) (
     reg  [3:0]   rf_w = 0, rf_r = 0;
     initial for (k = 0; k < 16; k = k + 1) rf[k] = 0;
     wire [363:0] rf_head = rf[rf_r];
-    wire         mir = fwd_en && mirror_en && acl_p[NP][4];
+    wire         acl_hit = acl_p[NP][10]; wire [1:0] acl_act = acl_p[NP][9:8]; wire [7:0] acl_idx = acl_p[NP][7:0];
+    wire         mir = fwd_en && mirror_en && acl_hit && (acl_act == 2'd0);
+    wire         enc = fwd_en && crypto_en && acl_hit && (acl_act == 2'd1) && r_en_x && (r_dx[3:0] == 4'd8);   // encrypt into the L3VNI
+    wire [171:0] r_dx_e = enc ? {r_dx[171:16], 4'b1000, acl_idx, r_dx[3:0]} : r_dx;
     // ---------------- delay line ----------------
-    reg          dv [0:DLY-1]; reg dsop [0:DLY-1]; reg deop [0:DLY-1]; reg derr [0:DLY-1]; reg [5:0] dlb [0:DLY-1]; reg [255:0] dd [0:DLY-1];
-    initial for (k = 0; k < DLY; k = k + 1) begin dv[k] = 0; dsop[k] = 0; deop[k] = 0; derr[k] = 0; dlb[k] = 0; dd[k] = 0; end
+    reg          dv [0:DLY-1]; reg dsop [0:DLY-1]; reg deop [0:DLY-1]; reg derr [0:DLY-1]; reg [5:0] dlb [0:DLY-1]; reg [255:0] dd [0:DLY-1]; reg [10:0] dsb [0:DLY-1];
+    initial for (k = 0; k < DLY; k = k + 1) begin dv[k] = 0; dsop[k] = 0; deop[k] = 0; derr[k] = 0; dlb[k] = 0; dd[k] = 0; dsb[k] = 0; end
     always @(posedge clk) begin
-        dv[0] <= iv; dsop[0] <= isop; deop[0] <= ieop; derr[0] <= ierr; dlb[0] <= ilb; dd[0] <= id;
-        for (k = 1; k < DLY; k = k + 1) begin dv[k] <= dv[k-1]; dsop[k] <= dsop[k-1]; deop[k] <= deop[k-1]; derr[k] <= derr[k-1]; dlb[k] <= dlb[k-1]; dd[k] <= dd[k-1]; end
+        dv[0] <= iv; dsop[0] <= isop; deop[0] <= ieop; derr[0] <= ierr; dlb[0] <= ilb; dd[0] <= id; dsb[0] <= {isb_esp, isb_nh, isb_pad};
+        for (k = 1; k < DLY; k = k + 1) begin dv[k] <= dv[k-1]; dsop[k] <= dsop[k-1]; deop[k] <= deop[k-1]; derr[k] <= derr[k-1]; dlb[k] <= dlb[k-1]; dd[k] <= dd[k-1]; dsb[k] <= dsb[k-1]; end
     end
+    // pop fields for the editor (fabric side): {1, next header, pad} into dmac[10:0] (acts 6, 9) or rip[10:0] (act 7)
+    wire [10:0]  sb_eop = dsb[DLY-1];
+    wire         eop_d  = deop[DLY-1];
+    wire [171:0] hx_raw = rf_head[343:172];
+    wire [3:0]   hx_act = hx_raw[3:0];
+    wire         hx_pop = !SIDE_N[0] && sb_eop[10] && eop_d;
+    wire [171:0] hx_dx  = (hx_pop && (hx_act == 4'd6 || hx_act == 4'd9)) ? {hx_raw[171:54], sb_eop, hx_raw[42:0]} :
+                          (hx_pop && hx_act == 4'd7) ? {hx_raw[171:102], sb_eop, hx_raw[90:0]} : hx_raw;
     wire        ov_i = dv[DLY-1], osop_i = dsop[DLY-1], oeop_i = deop[DLY-1];
     reg  [8:0]  wcnt = 9'd0;                        // words of the delayed frame before the current one
     wire [13:0] len = {wcnt, 5'd0} + {8'd0, dlb[DLY-1]};
@@ -562,8 +580,8 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16, NR = 16) (
     reg          rr_v = 0, rr_en_x = 0, rr_en_h = 0, rr_miss = 0, rr_resp = 0, rr_lim = 0, rr_m = 0;
     reg  [12:0]  rr_fx = 0; reg [171:0] rr_dx = 0, rr_dh = 0; reg [2:0] rr_cnt = 0; reg [3:0] rr_sess = 0;
     always @(posedge clk) begin
-        rr_v <= pv[NP]; rr_en_x <= w_en_x; rr_en_h <= w_en_h; rr_fx <= r_fx; rr_dx <= r_dx; rr_dh <= r_dh; rr_cnt <= r_cnt; rr_miss <= r_miss; rr_resp <= r_resp; rr_lim <= lim_hit;
-        rr_m <= mir; rr_sess <= acl_p[NP][3:0];
+        rr_v <= pv[NP]; rr_en_x <= w_en_x; rr_en_h <= w_en_h; rr_fx <= r_fx; rr_dx <= r_dx_e; rr_dh <= r_dh; rr_cnt <= r_cnt; rr_miss <= r_miss; rr_resp <= r_resp; rr_lim <= lim_hit;
+        rr_m <= mir; rr_sess <= acl_idx[3:0];
         sync_clr <= {sync_clr[1:0], clr};
         if (rr_v) begin
             rf[rf_w] <= {rr_m, rr_sess, rr_en_x, rr_en_h, rr_fx, rr_dx, rr_dh}; rf_w <= rf_w + 4'd1;
@@ -616,7 +634,7 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16, NR = 16) (
     always @(posedge clk) begin                     // output stage (one cycle after the delay line; DLY counts up to here minus one)
         ov <= ov_i; osop <= osop_i; oeop <= oeop_i; oerr <= derr[DLY-1]; olb <= dlb[DLY-1]; od <= dd[DLY-1];
         en_x <= rf_head[358]; en_h <= rf_head[357]; en_m <= rf_head[363];
-        desc_x <= {rf_head[356:344], len, rf_head[343:172]}; desc_h <= {13'd0, len, rf_head[171:0]};
+        desc_x <= {rf_head[356:344], len, hx_dx}; desc_h <= {13'd0, len, rf_head[171:0]};
         desc_m <= {13'd0, len, D(4'd11, {8'd0, rf_head[362:359]}, 3'd0, 24'd0, 48'd0, 32'd0, 48'd0, !SIDE_N[0])};   // mirror copy: session in vid, dcp on the fabric side
     end
     assign dbg = {rf_under, c_ldrop, rf_w, rf_r};

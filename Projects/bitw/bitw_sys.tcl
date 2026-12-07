@@ -1,17 +1,19 @@
 # Platform Designer system for bitw (bump-in-the-wire): PCIe Gen3 x4 endpoint (1172:ca7a, subsystem 000A, BAR0 256 KB),
 # two 4-channel Native PHYs (phyn = ConnectX-4 Lx lanes at 12.890625 Gb/s, ATX PLL on Y6; phyq = QSFP lanes at
 # 10.3125 Gb/s, ATX PLL on Y5), sensors as qsfp40am. Register map (32-bit registers, 16-byte stride):
-#   0x0000 leds  0x0010 magic  0x0020 uptime  0x0030 scratch  0x0040 sysid (0xCA7A0012)  0x0050 pcie status
+#   0x0000 leds  0x0010 magic  0x0020 uptime  0x0030 scratch  0x0040 sysid (0xCA7A0013)  0x0050 pcie status
 #   0x0060 / 0x0070 punt rate limit side N / Q {[31:16] burst, [15:0] tokens added every 65536 cycles of the side's RX clock; 0 = off}
 #   0x00C0 gateway MAC low 32 bits, 0x00D0 gateway MAC high 16 bits (anycast gateway / router MAC = control VF MAC)
-#   0x00E0 control {[19] mirroring, [18] ARP/ND responder (anycast gateway), [17] forwarding enable (tables), [16] punt/inject enable, [14:12] pcp, [11:0] control VLAN id}
+#   0x00E0 control {[20] ESP engines (AES-256-GCM), [19] mirroring, [18] ARP/ND responder (anycast gateway), [17] forwarding enable (tables), [16] punt/inject enable, [14:12] pcp, [11:0] control VLAN id}
 #   0x00F0..0x0120 hairpin FIFO (NIC side): frames in, drops, level, frames out
 #   0x0130 local VTEP IP   0x0140 table write address {[31:28] table, [15:0] index}   0x0150,0x0160,0x0170,0x0190 table write data D0..D3
 #   0x01A0 table write go (bit 0 toggles -> one write into both sides' copies). Tables (see fwd.v for entry layouts):
 #     0 VLAN (index vid)  1/2 MAC way 0/1 (crc32 of key)  3/4 VNI way 0/1  5 VTEP  6 routes {len-8, slot}  7 default route (vrf)  8 next hop
 #     9 IPv6 route low 128 bits (prefix, held)  10 IPv6 route high 32 bits {nh, valid, len, vrf} at {length index, slot} = commit  11 IPv6 default (vrf)
 #     12 flood list (4096 x {[81] last, [80] valid, [79:32] underlay MAC, [31:0] VTEP IP}; fabric TX clock, read by fw_repl)
-#     13 mirror ACL (16 rules x 6 words, index {rule[7:3], word[2:0]}; layout in fwd.v)  14 mirror sessions (16 x 2 words, index {session[4:1], word[0]}; fabric TX clock, layout in edit.v)
+#     13 ACL (16 rules x 6 words, index {rule[7:3], word[2:0]}; layout in fwd.v: action mirror/encrypt)  14 mirror sessions (16 x 2 words, index {session[4:1], word[0]}; fabric TX clock, layout in edit.v)
+#     15 ESP SAs (256 x items, index {sa[12:5], item[4:0]}, written into both fabric clock domains): items 0..14 AES-256 round keys (wire order, byte 0 first),
+#        16 {salt[127:96], spi[95:64], seq[63:0]} (editor: IV/sequence source), 17..20 GHASH H^1..H^4 (GCM bit order), 21 {salt[127:96], spi[95:64], valid[63]} (decryption SA by SPI low bits)
 #   0x01B0 activity word address {[7] 0 = MAC slots {way, index} (words 0..127) / 1 = /32 route slots (words 128..143), /128 slots (144..159)}
 #   0x01C0 activity control {[1] learn FIFO pop toggle, [0] capture toggle: latch the addressed word into 0x01D0 and clear it}
 #   0x01D0 captured activity word   0x01E0 learn FIFO head high {[31] valid, [27:16] vid, [15:0] mac[47:32]}   0x01F0 learn head low mac[31:0]
@@ -36,6 +38,7 @@
 #     +0x2E0 BUM replicator (side Q only): copies sent, +0x2F0 {frames too long[31:16], empty flood lists[15:0]} dropped
 #     +0x300 ARP requests / neighbour solicitations answered by the card, +0x310 punts dropped by the rate limit
 #     +0x320 frames mirrored (ACL hits), +0x330 mirror FIFO frames in, +0x340 mirror FIFO drops
+#     +0x350 ESP frames encrypted (side Q TX), +0x360 ESP frames decrypted (side Q RX), +0x370 bad ICV, +0x380 decryption input overflows
 #   capture RAMs (1024 x 128 bit per lane): side N lanes at 0x10000 + n*0x4000, side Q at 0x20000 + n*0x4000
 package require -exact qsys 25.1
 create_system bitw_sys
@@ -99,7 +102,7 @@ set pios {pio_leds Output 9 85 0x000  pio_magic Input 32 0 0x010  pio_uptime Inp
           pio_actaddr Output 32 0 0x1B0  pio_actctl Output 32 0 0x1C0  pio_actq Input 32 0 0x1D0  pio_learnhi Input 32 0 0x1E0  pio_learnlo Input 32 0 0x1F0}
 set sidebase(n) 0x400
 set sidebase(q) 0x800
-set sideregs {lctl lstat freq0 freq1 freq2 freq3 am0 am1 am2 am3 bad0 bad1 bad2 bad3 blk0 blk1 blk2 blk3 align amg rxf rxcrc rxctrl rxshort fin fdrop flvl fout txf txpz txg fl2 fdrp fl3 fdcp fmiss txdbg ffdbg punt inject flood ef edrop eenc edec fdbg rcop rdrop resp rlim mir min mdrop}
+set sideregs {lctl lstat freq0 freq1 freq2 freq3 am0 am1 am2 am3 bad0 bad1 bad2 bad3 blk0 blk1 blk2 blk3 align amg rxf rxcrc rxctrl rxshort fin fdrop flvl fout txf txpz txg fl2 fdrp fl3 fdcp fmiss txdbg ffdbg punt inject flood ef edrop eenc edec fdbg rcop rdrop resp rlim mir min mdrop etx erx ebad eovf}
 foreach s {n q} {
     set off 0
     foreach r $sideregs {
@@ -115,7 +118,7 @@ foreach {n dir w rv b} $pios {
     set_instance_parameter_value $n resetValue $rv
 }
 add_instance sysid altera_avalon_sysid_qsys
-set_instance_parameter_value sysid id 3396993042
+set_instance_parameter_value sysid id 3396993043
 add_instance i2c1 altera_avalon_i2c
 set_instance_parameter_value i2c1 FIFO_DEPTH 16
 add_instance i2c altera_avalon_i2c

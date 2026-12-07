@@ -12,14 +12,16 @@ module tb_fwd;
     wire ovq, osopq, oeopq, oerrq; wire [5:0] olbq; wire [255:0] odq; wire enxq, enhq, emq; wire [198:0] dxq, dhq, dmq;
     wire [31:0] cn [0:11]; wire [31:0] cq [0:11];
     reg resp_en = 1, mirror_en = 1; reg [31:0] plim = 0;
+    reg sb_esp = 0; reg [7:0] sb_nh = 0; reg [1:0] sb_pad = 0;                     // decryption sideband driven with the eop word (Q side)
+    reg t_sb = 0;
     reg [7:0] act_addr = 0; reg act_cap = 0, learn_pop = 0; wire [31:0] act_q; wire [63:0] learn_q;
-    fwd #(.SIDE_N(1), .TB(8)) n (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .resp_en(resp_en), .mirror_en(mirror_en), .plim(plim), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
+    fwd #(.SIDE_N(1), .TB(8)) n (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .resp_en(resp_en), .mirror_en(mirror_en), .crypto_en(1'b1), .isb_esp(1'b0), .isb_nh(8'd0), .isb_pad(2'd0), .plim(plim), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
         .en_m(emn), .desc_m(dmn), .n_mirror(cn[11]),
         .tw_we(tw_we), .tw_sel(tw_sel), .tw_addr(tw_addr), .tw_data(tw_data), .iv(iv_n), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id),
         .ov(ovn), .osop(osopn), .oeop(oeopn), .oerr(oerrn), .olb(olbn), .od(odn), .en_x(enxn), .en_h(enhn), .desc_x(dxn), .desc_h(dhn),
         .act_addr(act_addr), .act_cap(act_cap), .learn_pop(learn_pop), .act_q(act_q), .learn_q(learn_q),
         .n_punt(cn[0]), .n_inject(cn[1]), .n_flood(cn[2]), .n_l2(cn[3]), .n_l3(cn[4]), .n_drop(cn[5]), .n_dcp(cn[6]), .n_miss(cn[7]), .n_resp(cn[9]), .n_rlim(cn[10]), .dbg(cn[8]));
-    fwd #(.SIDE_N(0), .TB(8)) q (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .resp_en(resp_en), .mirror_en(mirror_en), .plim(plim), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
+    fwd #(.SIDE_N(0), .TB(8)) q (.clk(clk), .clr(1'b0), .fwd_en(fwd_en), .punt_en(punt_en), .resp_en(resp_en), .mirror_en(mirror_en), .crypto_en(1'b1), .isb_esp(sb_esp), .isb_nh(sb_nh), .isb_pad(sb_pad), .plim(plim), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
         .en_m(emq), .desc_m(dmq), .n_mirror(cq[11]),
         .tw_we(tw_we), .tw_sel(tw_sel), .tw_addr(tw_addr), .tw_data(tw_data), .iv(iv_q), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id),
         .ov(ovq), .osop(osopq), .oeop(oeopq), .oerr(oerrq), .olb(olbq), .od(odq), .en_x(enxq), .en_h(enhq), .desc_x(dxq), .desc_h(dhq),
@@ -45,9 +47,9 @@ module tb_fwd;
               h = crc32_8b(key6(len, vrf, pfx)); tw(9, 0, pfx); tw(10, {2'd0, gi[4:0], h[8:0]}, {96'd0, nh, 3'd0, 1'b1, len, vrf}); end endtask
     task set_def6; input [7:0] vrf; input [11:0] nh; tw(11, vrf, {112'd0, nh, 3'd0, 1'b1}); endtask
     task set_acl; input [4:0] rule; input [2:0] sides; input [1:0] ver; input [127:0] sv; input [127:0] sm; input [127:0] dv; input [127:0] dm;
-                  input [7:0] pv; input [7:0] pm; input [15:0] spv; input [15:0] spm; input [15:0] dpv; input [15:0] dpm; input [23:0] vv; input [23:0] vm; input [3:0] sess; begin
+                  input [7:0] pv; input [7:0] pm; input [15:0] spv; input [15:0] spm; input [15:0] dpv; input [15:0] dpm; input [23:0] vv; input [23:0] vm; input [1:0] action; input [7:0] idx; begin
         tw(13, {8'd0, rule, 3'd0}, sv); tw(13, {8'd0, rule, 3'd1}, sm); tw(13, {8'd0, rule, 3'd2}, dv); tw(13, {8'd0, rule, 3'd3}, dm);
-        tw(13, {8'd0, rule, 3'd4}, {pv, pm, spv, spm, dpv, dpm, vv, vm}); tw(13, {8'd0, rule, 3'd5}, {116'd0, sess, 2'b00, ver, 1'b0, sides[2:1], 1'b1});
+        tw(13, {8'd0, rule, 3'd4}, {pv, pm, spv, spm, dpv, dpm, vv, vm}); tw(13, {8'd0, rule, 3'd5}, {102'd0, action, idx, 10'd0, ver, 1'b0, sides[2:1], 1'b1});
     end endtask
     task set_nh; input [11:0] idx; input [2:0] typ; input [11:0] vid; input [47:0] dmac; input [7:0] vtep; input [23:0] vni; tw(8, idx, {32'd0, vni, vtep, dmac, vid, 1'b0, typ}); endtask   // typ 4 = self
     // frames
@@ -107,11 +109,11 @@ module tb_fwd;
         expq[eqw] = {xm, xsess, xfx, side, ex, eh, dx, dh, flen[15:0]}; eqw = eqw + 1; xfx = 13'd0; xm = 1'b0; xsess = 4'd0;
         pos = 0; @(negedge clk); cur_side = side;
         while (pos < flen) begin
-            iv = 1; isop = (pos == 0); ieop = (flen - pos <= 32); ilb = ieop ? flen - pos : 32;
+            iv = 1; isop = (pos == 0); ieop = (flen - pos <= 32); ilb = ieop ? flen - pos : 32; sb_esp = t_sb && ieop && !side;
             for (m = 0; m < 32; m = m + 1) id[8*m +: 8] = (pos + m < flen) ? fb[pos + m] : 8'h00;
             @(negedge clk); pos = pos + 32;
         end
-        iv = 0; repeat ($random & 3) @(negedge clk);
+        iv = 0; sb_esp = 0; repeat ($random & 3) @(negedge clk);
     end endtask
     integer ei;
     task check; input side; input ex; input eh; input [198:0] dx; input [198:0] dh; input [13:0] len; input em; input [198:0] dm; reg [5+13+1+1+1+172+172+16-1:0] e; begin
@@ -215,20 +217,27 @@ module tb_fwd;
         eth(48'hFFFFFFFFFFFF, VTM, 0, 16'h0806); pad(64);                          send(0, 1, 0, D(3, 4000, 0, 0, 0, 0, 0, 0), NONE);         // 21 ARP underlay
         vxlan(32'hC0A85A09, 4789, 24'd10100, MB1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40); send(0, 1, 0, D(3, 4000, 0, 0, 0, 0, 0, 0), NONE); // 22 other VTEP
         vxlan(MYIP, 4789, 24'd10100, 48'hFFFFFFFFFFFF, 16'h0806); pad(100);       send(0, 1, 0, D(6, 100, 0, 0, 0, 0, 0, 0), NONE);           // 23 bcast from fabric
+        vxlan(MYIP, 4789, 24'd10100, MB1, 16'h0806); arp(2, 48'h0000000000F2, 32'hC0A85102, 32'hC0A8510A);  send(0, 1, 0, D(6, 100, 0, 0, 0, 0, 0, 0), NONE);   // 23z 92-byte ARP reply from fabric (3 words, launch at eop)
         vxlan(MYIP, 4789, 24'd20001, GW, 16'h86DD); ip6(128'h20010DB8_00820000_00000000_00000007, 64, 6, 40); send(0, 1, 0, D(7, 200, 0, 0, MC2, 0, 0, 1), NONE); // 23a L3VNI v6 local
         vxlan(MYIP, 4789, 24'd20001, GW, 16'h86DD); ip6(128'h20010DB8_00050000_00000000_00000005, 64, 6, 40); send(0, 1, 0, D(3, 4000, 0, 0, 0, 0, 0, 0), NONE);  // 23b L3VNI v6 remote -> raw punt
         vxlan(MYIP, 4789, 24'd10100, GW, 16'h86DD); ip6(128'h20010DB8_00820000_00000000_00000005, 64, 6, 40); send(0, 1, 0, D(7, 200, 0, 0, MC2, 0, 0, 1), NONE); // 23c L2VNI inner v6 to gw -> route
         vxlan(MYIP, 4789, 24'd10100, GW, 16'h86DD); ip6(128'h20010DB8_00810000_00000000_00000001, 64, 6, 40); send(0, 1, 0, D(9, 100, 0, 0, 0, 0, 0, 0), NONE);   // 23d L2VNI inner v6 to the SVI -> act 9 punt
         // ---- mirror ACL: rules written late so that the earlier cases are unaffected ----
-        set_acl(0, 3'b010, 2'd0, 0, 0, {96'd0, 32'hC0A85200}, {96'd0, 32'hFFFFFF00}, 8'd6, 8'hFF, 0, 0, 16'd5201, 16'hFFFF, 24'd100, 24'hFFFFFF, 4'd3);          // from the NIC, VLAN 100, TCP to 192.168.82.0/24:5201
-        set_acl(1, 3'b100, 2'd1, {96'd0, 32'hC0A85100}, {96'd0, 32'hFFFFFF00}, 0, 0, 0, 0, 0, 0, 0, 0, 24'd10100, 24'hFFFFFF, 4'd5);                             // from the fabric, VNI 10100, inner IPv4 from 192.168.81.0/24
-        set_acl(2, 3'b010, 2'd2, 0, 0, 128'h20010DB8_00050000_00000000_00000000, 128'hFFFFFFFF_FFFF0000_00000000_00000000, 0, 0, 0, 0, 0, 0, 0, 0, 4'd7);        // from the NIC, IPv6 to 2001:db8:5::/48
+        set_acl(0, 3'b010, 2'd0, 0, 0, {96'd0, 32'hC0A85200}, {96'd0, 32'hFFFFFF00}, 8'd6, 8'hFF, 0, 0, 16'd5201, 16'hFFFF, 24'd100, 24'hFFFFFF, 2'd0, 8'd3);     // from the NIC, VLAN 100, TCP to 192.168.82.0/24:5201 -> mirror 3
+        set_acl(1, 3'b100, 2'd1, {96'd0, 32'hC0A85100}, {96'd0, 32'hFFFFFF00}, 0, 0, 0, 0, 0, 0, 0, 0, 24'd10100, 24'hFFFFFF, 2'd0, 8'd5);                        // from the fabric, VNI 10100, inner IPv4 from 192.168.81.0/24 -> mirror 5
+        set_acl(2, 3'b010, 2'd2, 0, 0, 128'h20010DB8_00050000_00000000_00000000, 128'hFFFFFFFF_FFFF0000_00000000_00000000, 0, 0, 0, 0, 0, 0, 0, 0, 2'd0, 8'd7);   // from the NIC, IPv6 to 2001:db8:5::/48 -> mirror 7
+        set_acl(3, 3'b010, 2'd1, 0, 0, {96'd0, 32'h0A050000}, {96'd0, 32'hFFFF0000}, 0, 0, 0, 0, 0, 0, 0, 0, 2'd1, 8'd9);                                          // from the NIC, IPv4 to 10.5.0.0/16 -> encrypt with SA 9
         repeat (4) @(negedge clk);
         eth(GW, MB1, 100, 16'h0800); ip4(32'hC0A85205, 64, 6, 40); l4(16'd1234, 16'd5201); xm = 1; xsess = 3; send(1, 0, 1, NONE, D(7, 200, 0, 0, MC2, 0, 0, 0));   // 37 routed + mirrored
         eth(GW, MB1, 100, 16'h0800); ip4(32'hC0A85205, 64, 6, 40); l4(16'd1234, 16'd80);                   send(1, 0, 1, NONE, D(7, 200, 0, 0, MC2, 0, 0, 0));   // 38 other port: not mirrored
         eth(GW, MB1, 100, 16'h86DD); ip6(128'h20010DB8_00050000_00000000_00000005, 64, 6, 40); l4(1, 2); xm = 1; xsess = 7; send(1, 1, 0, D(8, 0, 0, 24'd20001, MDD, VTIP, VTM, 0), NONE);  // 39 v6 into the L3VNI + mirrored
         eth(MA1, MB1, 100, 16'h0800); ip4(32'hC0A85205, 64, 17, 40); l4(16'd1, 16'd5201);                  send(1, 1, 0, D(5, 0, 0, 24'd10100, 0, VTIP, VTM, 0), NONE);   // 40 UDP: not mirrored
         vxlan(MYIP, 4789, 24'd10100, MB1, 16'h0800); ip4(32'hC0A85105, 64, 6, 40); xm = 1; xsess = 5;     send(0, 1, 0, D(6, 100, 0, 0, 0, 0, 0, 0), NONE);              // 41 fabric: decap + mirrored (dcp)
+        eth(GW, MB1, 100, 16'h0800); ip4(32'h0A050505, 64, 6, 40);                                       send(1, 1, 0, D(8, 12'h809, 0, 24'd20001, MDD, VTIP, VTM, 0), NONE);   // 42 route into the L3VNI, encrypt with SA 9
+        t_sb = 1; sb_nh = 8'd6; sb_pad = 2'd3;
+        vxlan(MYIP, 4789, 24'd10100, 48'h000000000077, 16'h0800); ip4(32'hC0A85105, 64, 50, 40); xm = 1; xsess = 5; send(0, 1, 0, D(6, 100, 0, 0, {37'd0, 1'b1, 8'd6, 2'd3}, 0, 0, 0), NONE);   // 43 decrypted frame: pop fields in dmac (inner src .81.10 -> rule 1 mirrors it too)
+        vxlan(MYIP, 4789, 24'd20001, GW, 16'h0800); ip4(32'hC0A85207, 64, 50, 40);                       send(0, 1, 0, D(7, 200, 0, 0, MC2, {21'd0, 1'b1, 8'd6, 2'd3}, 0, 1), NONE);  // 44 decrypted, routed locally: pop fields in rip
+        t_sb = 0;
         repeat (60) @(negedge clk);
         fwd_en = 0; eth(MA1, MB1, 100, 16'h0800); ip4(32'h0A0A0A0A, 64, 6, 40); send(1, 1, 0, D(0, 0, 0, 0, 0, 0, 0, 0), NONE); send(0, 1, 0, D(0, 0, 0, 0, 0, 0, 0, 0), NONE);
         repeat (60) @(negedge clk);
@@ -256,11 +265,11 @@ module tb_fwd;
             if (cn[8][15:8] !== 8'd0) begin nerr = nerr + 1; $display("learn drops %0d", cn[8][15:8]); end
             if (cn[9] !== 32'd4) begin nerr = nerr + 1; $display("answered %0d (exp 4)", cn[9]); end
             if (cn[10] !== 32'd2) begin nerr = nerr + 1; $display("rate limited %0d (exp 2)", cn[10]); end
-            if (cn[11] !== 32'd2 || cq[11] !== 32'd1) begin nerr = nerr + 1; $display("mirrored N %0d Q %0d (exp 2 / 1)", cn[11], cq[11]); end
+            if (cn[11] !== 32'd2 || cq[11] !== 32'd2) begin nerr = nerr + 1; $display("mirrored N %0d Q %0d (exp 2 / 2)", cn[11], cq[11]); end
         end
         $display("checked %0d errors %0d | N: punt %0d inject %0d flood %0d l2 %0d l3 %0d drop %0d dcp %0d miss %0d under %0d", nchk, nerr, cn[0], cn[1], cn[2], cn[3], cn[4], cn[5], cn[6], cn[7], cn[8] >> 16);
         $display("Q: punt %0d inject %0d flood %0d l2 %0d l3 %0d drop %0d dcp %0d miss %0d under %0d", cq[0], cq[1], cq[2], cq[3], cq[4], cq[5], cq[6], cq[7], cq[8] >> 16);
-        if (nerr == 0 && nchk == 59) $display("PASS"); else $display("FAIL");
+        if (nerr == 0 && nchk == 63) $display("PASS"); else $display("FAIL");
         $finish;
     end
 endmodule

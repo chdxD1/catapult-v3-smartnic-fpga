@@ -22,6 +22,7 @@ CX3=${CX3:-$(detect_cx3)}
 [ -n "$CX3" ] || CX3=$(sudo ip netns exec $FAR sh -c 'for d in /sys/class/net/*; do n=${d##*/}; case $n in *d1) continue;; esac; drv=$(readlink -f "$d/device/driver" 2>/dev/null || true); [ "${drv##*/}" = mlx4_core ] && { echo "$n"; break; }; done' 2>/dev/null || true)
 [ -n "$CX3" ] || { echo "no ConnectX-3 port found (set CX3=...)" >&2; exit 1; }
 B=./bitw.py
+ESPKEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f; ESPSALT=a1b2c3d4; ESPKEY2=1f1e1d1c1b1a19181716151413121110ffeeddccbbaa99887766554433221100; ESPSALT2=55667788
 GWMAC=02:ca:7a:00:00:10; RTMAC=02:ca:7a:00:00:11; WL1MAC=02:00:00:00:01:10; WL2MAC=02:00:00:00:02:20; FHMAC=02:00:00:00:0f:02
 ns() { sudo ip netns exec "$@"; }
 # namespace teardown is asynchronous: a VLAN id can still be taken by a device in a dying namespace for a moment
@@ -76,10 +77,18 @@ setup() {
   ns $FAR ip link add vx20001 type vxlan id 20001 local 192.168.90.2 dstport 4789 nolearning; ns $FAR ip link set vx20001 master brf20001 up
   ns $FAR ip link add lo5 type dummy; ns $FAR ip link set lo5 master vrfF up; ns $FAR ip addr add 10.5.5.5/8 dev lo5; ns $FAR ip addr add 2001:db8:5::5/48 dev lo5
   # mirror collector: GRE (transparent Ethernet bridging) terminated at 10.5.5.5 in vrfF, any sender; the mirrored frames count on it
-  ns $FAR ip link add gretap1 type gretap local 10.5.5.5 dev vrfF; ns $FAR ip link set gretap1 up
+  ns $FAR ip link add gretap1 type gretap local 10.5.5.5; ns $FAR ip link set gretap1 up     # unbound: the GRE lookup must match packets entering via the L3VNI bridge in vrfF
   # mirror policy for evpnd: TCP from the workloads in VNI 10100 to port 5201 -> GRE to 10.5.5.5 through the L3VNI (vrf1)
-  echo '{"sessions": {"1": {"target": "10.5.5.5", "vrf": "vrf1", "gre_src": "192.168.90.1"}},' > /tmp/evpnd-mirror.json
-  echo ' "rules": [{"session": 1, "from": "nic", "vni": 10100, "ip": 4, "proto": 6, "dport": 5201}]}' >> /tmp/evpnd-mirror.json
+  echo '{"sessions": {"1": {"target": "10.5.5.5", "vrf": "vrf1", "gre_src": "10.1.1.1"}},' > /tmp/evpnd-mirror.json
+  echo ' "sas": {"7": {"key": "'$ESPKEY'", "salt": "0x'$ESPSALT'", "spi": "0x1007"}, "9": {"key": "'$ESPKEY2'", "salt": "0x'$ESPSALT2'", "spi": "0x2009"}},' >> /tmp/evpnd-mirror.json
+  echo ' "rules": [{"session": 1, "from": "nic", "vni": 10100, "ip": 4, "proto": 6, "dport": 5201},' >> /tmp/evpnd-mirror.json
+  echo '           {"action": "encrypt", "sa": 7, "from": "nic", "ip": 4, "src": "192.168.82.0/24", "dst": "10.5.5.5/32"}]}' >> /tmp/evpnd-mirror.json
+  # ESP peer in far: our SA 7 (SPI 0x1007) protects wl2 -> 10.5.5.5 (card encrypts, far's kernel decrypts); far encrypts the
+  # replies with SPI 0x2009 = our decryption SA 9 (index = SPI low bits). rfc4106 key = AES-256 key || salt.
+  ns $FAR ip xfrm state add src 192.168.82.20 dst 10.5.5.5 proto esp spi 0x1007 mode transport aead "rfc4106(gcm(aes))" 0x$ESPKEY$ESPSALT 128 sel src 192.168.82.20 dst 10.5.5.5
+  ns $FAR ip xfrm state add src 10.5.5.5 dst 192.168.82.20 proto esp spi 0x2009 mode transport aead "rfc4106(gcm(aes))" 0x$ESPKEY2$ESPSALT2 128 sel src 10.5.5.5 dst 192.168.82.20
+  ns $FAR ip xfrm policy add src 192.168.82.20 dst 10.5.5.5 dir in tmpl proto esp mode transport level required
+  ns $FAR ip xfrm policy add src 10.5.5.5 dst 192.168.82.20 dir out tmpl proto esp mode transport level required
   ns $FAR sysctl -qw net.ipv6.conf.all.forwarding=1 net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv4.tcp_l3mdev_accept=1 net.ipv4.udp_l3mdev_accept=1
   # ---- gw: the leaf's control plane behind the control VLAN
   sudo ip netns add gw
@@ -89,6 +98,7 @@ setup() {
   else mkvlan $NIC ctl 4000; sudo ip link set ctl netns gw; CTLMTU=1554; fi
   ns gw ip link set lo up; ns gw ip link set ctl address $GWMAC mtu $CTLMTU up; ns gw ip addr add 192.168.90.1/24 dev ctl
   ns gw ip link add vrf1 type vrf table 1001; ns gw ip link set vrf1 up
+  ns gw ip link add lo1 type dummy; ns gw ip link set lo1 master vrf1 up; ns gw ip addr add 10.1.1.1/32 dev lo1   # mirror GRE source: routable in the collector's VRF (type-5), else rp_filter at the collector drops it
   for v in 100:81 200:82; do vid=${v%:*}; net=${v#*:}
     ns gw ip link add br$vid type bridge; ns gw ip link set br$vid address $GWMAC mtu 1500 master vrf1 up   # default ageing (300 s): the card's activity bitmaps refresh entries in use
     ns gw ip addr add 192.168.$net.1/24 dev br$vid; ns gw ip addr add 2001:db8:$net::1/64 dev br$vid
@@ -200,6 +210,18 @@ frr defaults datacenter
 hostname wl
 log syslog informational
 !
+! the gateway exports EVPN host routes (/32, /128) of the workload's own subnet; a host must not route to its neighbours
+! through the anycast gateway (the far leaf's bridge drops frames carrying its own anycast MAC as source), so drop them
+ip prefix-list NOHOST seq 5 deny 192.168.81.0/24 ge 25
+ip prefix-list NOHOST seq 10 permit any
+ipv6 prefix-list NOHOST6 seq 5 deny 2001:db8:81::/64 ge 65
+ipv6 prefix-list NOHOST6 seq 10 permit any
+route-map FROMGW permit 10
+ match ip address prefix-list NOHOST
+exit
+route-map FROMGW6 permit 10
+ match ipv6 address prefix-list NOHOST6
+exit
 router bgp 65010
  bgp router-id 10.77.0.1
  no bgp ebgp-requires-policy
@@ -209,11 +231,13 @@ router bgp 65010
  !
  address-family ipv4 unicast
   neighbor 192.168.81.1 activate
+  neighbor 192.168.81.1 route-map FROMGW in
   redistribute connected
  exit-address-family
  !
  address-family ipv6 unicast
   neighbor 2001:db8:81::1 activate
+  neighbor 2001:db8:81::1 route-map FROMGW6 in
   redistribute connected
  exit-address-family
 exit
@@ -222,7 +246,7 @@ CFG
   sudo $B --side n --clear >/dev/null; sudo $B --side q --clear >/dev/null
   sudo $B --side n --pause 1 >/dev/null     # PAUSE towards the host NIC when the 40G fabric side is oversubscribed (the NIC honours it: ethtool -a rx on)
   sudo rm -f /tmp/evpnd.log
-  sudo systemd-run --unit evpnd --collect -p StandardOutput=append:/tmp/evpnd.log -p StandardError=append:/tmp/evpnd.log \
+  sudo systemd-run --unit evpnd --collect -p StandardOutput=append:/tmp/evpnd.log -p StandardError=append:/tmp/evpnd.log ${BITW_SYSID:+--setenv=BITW_SYSID=$BITW_SYSID} \
     ip netns exec gw $HERE/evpnd.py -v --ctl-vid 4000 --mirror /tmp/evpnd-mirror.json >/dev/null                 # explicit: on the control VF ctl is not a VLAN sub-device
   sleep 2; cat /tmp/evpnd.log
 }
@@ -262,6 +286,13 @@ iperf() {
     set -- $t; (ns $3 iperf3 -s -1 >/dev/null 2>&1 &); sleep 1
     echo "--- TCP $4: $1 -> $2"; ns $1 iperf3 -c $2 -t 4 2>&1 | grep -E "receiver" || echo "iperf failed"
   done
+  echo "--- ESP (wl2 -> 10.5.5.5 encrypted by the card, far decrypts and replies encrypted, the card decrypts)"
+  local e0 e1 d0 d1
+  e0=$(sudo $B --side q | sed -n 's/.*encrypted \([0-9]*\).*/\1/p' | head -1); d0=$(sudo $B --side q | sed -n 's/.*decrypted \([0-9]*\).*/\1/p' | head -1)
+  if ns wl2 ping -c 4 -i 0.2 -W 1 10.5.5.5 >/dev/null 2>&1; then echo "OK    wl2 -> 10.5.5.5 through ESP"; else echo "FAIL  wl2 -> 10.5.5.5 through ESP"; fi
+  e1=$(sudo $B --side q | sed -n 's/.*encrypted \([0-9]*\).*/\1/p' | head -1); d1=$(sudo $B --side q | sed -n 's/.*decrypted \([0-9]*\).*/\1/p' | head -1)
+  echo "      card: encrypted +$((e1 - e0)) decrypted +$((d1 - d0)); far xfrm:"; ns $FAR ip -s xfrm state | grep -E "spi|lifetime current|replay-window" | head -8 | sed 's/^/      /'
+  (ns $FAR iperf3 -s -1 >/dev/null 2>&1 &); sleep 1; echo "--- TCP ESP: wl2 -> 10.5.5.5"; ns wl2 iperf3 -c 10.5.5.5 -t 4 2>&1 | grep -E "receiver" || echo "iperf failed"
   echo "--- mirror"
   local mc mr
   mc=$(ns $FAR ip -s link show gretap1 | awk '/RX:/{getline; print $2}'); mr=$(sudo $B --side n | sed -n 's/.*mirrored \([0-9]*\).*/\1/p' | head -1)
