@@ -49,7 +49,8 @@ module aes256_pipe #(parameter SAW = 8) (
 endmodule
 
 // GF(2^128) multiply of GCM (the specification's bit order: bit 127 of the 128-bit number is the x^0 coefficient), two
-// pipeline stages: carry-less product, then reduction by x^128 + x^7 + x^2 + x + 1.
+// pipeline stages: carry-less product by two-level Karatsuba (nine 32x32 partial products instead of sixteen), then the
+// reduction by x^128 + x^7 + x^2 + x + 1.
 module gfmul2 (
     input  wire         clk,
     input  wire         iv,
@@ -58,13 +59,18 @@ module gfmul2 (
     output reg  [127:0] p = 128'd0
 );
     function [127:0] rev; input [127:0] x; integer i; begin for (i = 0; i < 128; i = i + 1) rev[i] = x[127-i]; end endfunction
+    function [62:0] clm32; input [31:0] x, y; integer i; begin clm32 = 63'd0; for (i = 0; i < 32; i = i + 1) if (y[i]) clm32 = clm32 ^ ({31'd0, x} << i); end endfunction
+    function [126:0] clm64; input [63:0] x, y; reg [62:0] z0, z1, zm; begin   // one Karatsuba level over 32-bit halves
+        z0 = clm32(x[31:0], y[31:0]); z1 = clm32(x[63:32], y[63:32]); zm = clm32(x[31:0] ^ x[63:32], y[31:0] ^ y[63:32]);
+        clm64 = {64'd0, z0} ^ ({64'd0, z1} << 64) ^ ({64'd0, zm ^ z0 ^ z1} << 32);
+    end endfunction
+    function [254:0] clm128; input [127:0] x, y; reg [126:0] z0, z1, zm; begin   // second level over 64-bit halves
+        z0 = clm64(x[63:0], y[63:0]); z1 = clm64(x[127:64], y[127:64]); zm = clm64(x[63:0] ^ x[127:64], y[63:0] ^ y[127:64]);
+        clm128 = {128'd0, z0} ^ ({128'd0, z1} << 128) ^ ({128'd0, zm ^ z0 ^ z1} << 64);
+    end endfunction
     reg          v1 = 1'b0;
     reg  [254:0] pp = 255'd0;
-    reg  [254:0] acc; reg [127:0] ar, br; integer i;
-    always @* begin
-        ar = rev(a); br = rev(b); acc = 255'd0;
-        for (i = 0; i < 128; i = i + 1) if (br[i]) acc = acc ^ ({127'd0, ar} << i);
-    end
+    wire [254:0] acc = clm128(rev(a), rev(b));
     reg [133:0] t; reg [127:0] r;
     always @* begin
         t = {6'd0, pp[127:0]} ^ {7'd0, pp[254:128]} ^ ({7'd0, pp[254:128]} << 1) ^ ({7'd0, pp[254:128]} << 2) ^ ({7'd0, pp[254:128]} << 7);
