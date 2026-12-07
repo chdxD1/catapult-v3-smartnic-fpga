@@ -22,7 +22,7 @@ CX3=${CX3:-$(detect_cx3)}
 [ -n "$CX3" ] || CX3=$(sudo ip netns exec $FAR sh -c 'for d in /sys/class/net/*; do n=${d##*/}; case $n in *d1) continue;; esac; drv=$(readlink -f "$d/device/driver" 2>/dev/null || true); [ "${drv##*/}" = mlx4_core ] && { echo "$n"; break; }; done' 2>/dev/null || true)
 [ -n "$CX3" ] || { echo "no ConnectX-3 port found (set CX3=...)" >&2; exit 1; }
 B=./bitw.py
-ESPKEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f; ESPSALT=a1b2c3d4; ESPKEY2=1f1e1d1c1b1a19181716151413121110ffeeddccbbaa99887766554433221100; ESPSALT2=55667788
+ESPKEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f; ESPSALT=a1b2c3d4; ESPKEY3=3333333333333333333333333333333333333333333333333333333333333333; ESPSALT3=0303c3d3; ESPKEY2=1f1e1d1c1b1a19181716151413121110ffeeddccbbaa99887766554433221100; ESPSALT2=55667788
 GWMAC=02:ca:7a:00:00:10; RTMAC=02:ca:7a:00:00:11; WL1MAC=02:00:00:00:01:10; WL2MAC=02:00:00:00:02:20; FHMAC=02:00:00:00:0f:02
 ns() { sudo ip netns exec "$@"; }
 # namespace teardown is asynchronous: a VLAN id can still be taken by a device in a dying namespace for a moment
@@ -80,8 +80,11 @@ setup() {
   ns $FAR ip link add gretap1 type gretap local 10.5.5.5; ns $FAR ip link set gretap1 up     # unbound: the GRE lookup must match packets entering via the L3VNI bridge in vrfF
   ns $FAR ip link add gretap6 type ip6gretap local 2001:db8:5::5; ns $FAR ip link set gretap6 up   # IPv6 GRE carrier collector
   # mirror policy for evpnd: TCP from the workloads in VNI 10100 to port 5201 -> GRE to 10.5.5.5 through the L3VNI (vrf1)
-  echo '{"sessions": {"1": {"target": "10.5.5.5", "vrf": "vrf1", "gre_src": "10.1.1.1"}, "2": {"target": "2001:db8:5::5", "vrf": "vrf1", "gre_src": "2001:db8:1::1"}},' > /tmp/evpnd-mirror.json
-  echo ' "sas": {"7": {"key": "'$ESPKEY'", "salt": "0x'$ESPSALT'", "spi": "0x1007"}, "9": {"key": "'$ESPKEY2'", "salt": "0x'$ESPSALT2'", "spi": "0x2009"}},' >> /tmp/evpnd-mirror.json
+  echo '{"sessions": {"1": {"target": "10.5.5.5", "vrf": "vrf1", "gre_src": "10.1.1.1", "sa": 3}, "2": {"target": "2001:db8:5::5", "vrf": "vrf1", "gre_src": "2001:db8:1::1"}},' > /tmp/evpnd-mirror.json
+  echo ' "sas": {"3": {"key": "'$ESPKEY3'", "salt": "0x'$ESPSALT3'", "spi": "0x1003"}, "7": {"key": "'$ESPKEY'", "salt": "0x'$ESPSALT'", "spi": "0x1007"}, "9": {"key": "'$ESPKEY2'", "salt": "0x'$ESPSALT2'", "spi": "0x2009"}},' >> /tmp/evpnd-mirror.json
+  # the IPv4 mirror session is ESP-protected (SA 3, SPI 0x1003, one direction): far decrypts, the policy covers GRE from the gateway's loopback
+  ns $FAR ip xfrm state add src 10.1.1.1 dst 10.5.5.5 proto esp spi 0x1003 mode transport aead "rfc4106(gcm(aes))" 0x$ESPKEY3$ESPSALT3 128 sel src 10.1.1.1 dst 10.5.5.5 proto gre
+  ns $FAR ip xfrm policy add src 10.1.1.1 dst 10.5.5.5 proto gre dir in tmpl proto esp mode transport level required
   echo ' "rules": [{"session": 1, "from": "nic", "vni": 10100, "ip": 4, "proto": 6, "dport": 5201},' >> /tmp/evpnd-mirror.json
   echo '           {"session": 2, "from": "nic", "vni": 10100, "ip": 6, "proto": 6, "dport": 5201},' >> /tmp/evpnd-mirror.json
   echo '           {"action": "encrypt", "sa": 7, "from": "nic", "ip": 4, "src": "192.168.82.0/24", "dst": "10.5.5.5/32"}]}' >> /tmp/evpnd-mirror.json
@@ -298,7 +301,7 @@ iperf() {
   echo "--- mirror"
   local mc mr
   mc=$(ns $FAR ip -s link show gretap1 | awk '/RX:/{getline; print $2}'); mr=$(sudo $B --side n | sed -n 's/.*mirrored \([0-9]*\).*/\1/p' | head -1)
-  if [ "${mc:-0}" -gt 0 ]; then echo "OK    mirror: $mc GRE frames at the collector behind far ($mr frames mirrored by the card)"; else echo "FAIL  mirror: nothing at the collector (card mirrored ${mr:-?})"; fi
+  if [ "${mc:-0}" -gt 0 ]; then echo "OK    mirror (ESP-protected GRE, far decrypts): $mc frames at the collector behind far ($mr frames mirrored by the card)"; else echo "FAIL  mirror: nothing at the collector (card mirrored ${mr:-?})"; fi
   mc=$(ns $FAR ip -s link show gretap6 | awk '/RX:/{getline; print $2}')
   if [ "${mc:-0}" -gt 0 ]; then echo "OK    mirror over an IPv6 GRE carrier: $mc frames at the IPv6 collector"; else echo "FAIL  mirror over IPv6 GRE: nothing at the IPv6 collector"; fi
 }

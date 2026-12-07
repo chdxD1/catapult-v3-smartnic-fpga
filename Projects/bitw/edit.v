@@ -21,7 +21,9 @@
 //      GRE addresses, proto / next header 47) + GRE 0x6558 in front of the frame (dcp: in front of the decapsulated inner
 //      frame). The session (descriptor vid[3:0]) comes from table 14 (4 words per session, index {session[5:2], word[1:0]}):
 //      word 0 {GRE dst IPv4[127:96], GRE src IPv4[95:64], VTEP IP[63:32], VNI[31:8], [0] IPv6 carrier}, word 1 {router
-//      MAC[127:80], VTEP MAC[79:32]}, word 2 GRE src IPv6, word 3 GRE dst IPv6; written in this clock domain (tw_*)
+//      MAC[127:80], VTEP MAC[79:32], [8:1] SA, [0] encrypt}, word 2 GRE src IPv6, word 3 GRE dst IPv6; written in this clock
+//      domain (tw_*). With the encrypt flag the carrier gets protocol 50 and an ESP header + IV (the session's SA) between the
+//      IP header and GRE, and the encryption engine behind the editor protects GRE + frame (next header 47).
 // dcp: the input frame is VXLAN-encapsulated (inner Ethernet at 50, inner IP header at 64) - for actions 7 and 8.
 // Descriptor (valid with the sop word): {len, dcp, rmac, rip, dmac, vni, pcp, vid, act}.
 module frame_edit (
@@ -122,7 +124,6 @@ module frame_edit (
     wire         esa_wb;                             // seq write-back
     reg  [31:0]  esalt_r = 0, espi_r = 0; reg [63:0] eseq_r = 0;
     wire         esa_hw = tw_we && tw_sel == 4'd15 && tw_addr[4:0] == 5'd16;
-    sdp_ram #(128, 8) r_esa (.clk(clk), .we(esa_hw || esa_wb), .waddr(esa_hw ? tw_addr[12:5] : vid[7:0]), .wdata(esa_hw ? tw_data : {esalt_r, espi_r, eseq_r + 64'd1}), .raddr(vid[7:0]), .q(q_esa));
     wire [7:0]   l3_off = (dcp || pop) ? 8'd64 : (tag0 ? 8'd18 : 8'd14);     // input offset of the IP header for routing actions
     wire [15:0]  etype  = H[8*(l3_off - 8'd2) +: 16];
     wire         is_v6  = (etype == 16'hDD86);
@@ -132,6 +133,9 @@ module frame_edit (
     wire [15:0]  pay = in_len - {8'd0, l3_off} - {8'd0, iplen};                       // bytes after the IP header
     wire [1:0]   epad = 2'd0 - (pay[1:0] + 2'd2);                                      // ESP pad so that payload + pad + 2 is a multiple of 4
     wire [15:0]  esp_extra = {14'd0, epad} + 16'd34;                                   // ESP header + IV, trailer, ICV
+    wire [15:0]  pay11 = in_len - (dcp ? 16'd50 : 16'd0) + 16'd4;                      // encrypted mirror: GRE + frame
+    wire [1:0]   epad11 = 2'd0 - (pay11[1:0] + 2'd2);
+    wire [15:0]  esp_extra11 = {14'd0, epad11} + 16'd34;
     // mirror session table, read by the descriptor's session from the frame start on (q valid from H1)
     wire [127:0] q_s0, q_s1, q_s2, q_s3;
     sdp_ram #(128, 4) r_s0 (.clk(clk), .we(tw_we && tw_sel == 4'd14 && tw_addr[1:0] == 2'd0), .waddr(tw_addr[5:2]), .wdata(tw_data), .raddr(vid[3:0]), .q(q_s0));
@@ -139,8 +143,12 @@ module frame_edit (
     sdp_ram #(128, 4) r_s2 (.clk(clk), .we(tw_we && tw_sel == 4'd14 && tw_addr[1:0] == 2'd2), .waddr(tw_addr[5:2]), .wdata(tw_data), .raddr(vid[3:0]), .q(q_s2));
     sdp_ram #(128, 4) r_s3 (.clk(clk), .we(tw_we && tw_sel == 4'd14 && tw_addr[1:0] == 2'd3), .waddr(tw_addr[5:2]), .wdata(tw_data), .raddr(vid[3:0]), .q(q_s3));
     wire [31:0]  s_gdip = q_s0[127:96], s_gsip = q_s0[95:64], s_vtep_ip = q_s0[63:32]; wire [23:0] s_vni = q_s0[31:8]; wire s_v6 = q_s0[0];
-    wire [47:0]  s_rmac = q_s1[127:80], s_vtep_mac = q_s1[79:32];
+    wire [47:0]  s_rmac = q_s1[127:80], s_vtep_mac = q_s1[79:32]; wire [7:0] s_sa = q_s1[8:1]; wire s_enc = q_s1[0];
     wire [127:0] s_gsip6 = q_s2, s_gdip6 = q_s3;
+    wire         enc11 = (act == 4'd11) && s_enc;                     // encrypted mirror (valid from the cycle after the frame start)
+    reg          enc11_r = 0; reg [7:0] gsa_r = 0;                    // registered at H1
+    wire [7:0]   esa_rd = (act == 4'd11) ? s_sa : vid[7:0];
+    sdp_ram #(128, 8) r_esa (.clk(clk), .we(esa_hw || esa_wb), .waddr(esa_hw ? tw_addr[12:5] : (enc11_r ? gsa_r : vid[7:0])), .wdata(esa_hw ? tw_data : {esalt_r, espi_r, eseq_r + 64'd1}), .raddr(esa_rd), .q(q_esa));
     wire [31:0]  rip_e = (act == 4'd11) ? s_vtep_ip : rip;             // outer destination used by the checksum at H2
     wire         head_words_in = in_done || (in_cnt >= {13'd0, need_words});
     // H1
@@ -149,7 +157,7 @@ module frame_edit (
     reg  [127:0] ns_tgt_r = 0;                       // ICMPv6 target of a neighbour solicitation (IP header + 48)
     reg  [15:0]  inner_len_r = 0, esp_extra_r = 0; reg [15:0] ietype_r = 0; reg [7:0] onh_r = 0;
     reg  [95:0]  eth_r = 0, inner_macs_r = 0;
-    wire [15:0]  inner_len = (act == 4'd5) ? in_len - (tag0 ? 16'd4 : 16'd0) : (act == 4'd11) ? in_len - (dcp ? 16'd50 : 16'd0) + (s_v6 ? 16'd58 : 16'd38) : in_len - {8'd0, l3_off} + 16'd14 + (enc ? esp_extra : 16'd0);
+    wire [15:0]  inner_len = (act == 4'd5) ? in_len - (tag0 ? 16'd4 : 16'd0) : (act == 4'd11) ? in_len - (dcp ? 16'd50 : 16'd0) + (s_v6 ? 16'd58 : 16'd38) + (s_enc ? esp_extra11 : 16'd0) : in_len - {8'd0, l3_off} + 16'd14 + (enc ? esp_extra : 16'd0);
     // H2 (+ H2b for the neighbour advertisement checksum: partial sums, then their total, folded in H3)
     reg  [15:0]  ip_len_r = 0, udp_len_r = 0; reg [19:0] csum1_r = 0; reg [19:0] hsum_r = 0; reg [319:0] iph_out_r = 0;
     function [19:0] hsum; input [319:0] h; integer i; begin hsum = 20'd0; for (i = 0; i < 10; i = i + 1) if (i != 5) hsum = hsum + {h[16*i +: 8], h[16*i+8 +: 8]}; end endfunction   // IPv4 header words, checksum field excluded
@@ -173,12 +181,13 @@ module frame_edit (
     // mirror: inner Ethernet to the target's leaf, IPv4 carrier, GRE transparent Ethernet bridging
     wire [16:0]  csumg2 = csumg1_r[15:0] + csumg1_r[19:16];
     wire [15:0]  csumg  = ~(csumg2[15:0] + csumg2[16]);
+    wire [7:0]   gproto = enc11_r ? 8'd50 : 8'd47;                   // carrier protocol: ESP when the mirror is encrypted
     wire [111:0] eth_g = {8'h00, 8'h08, rt_mac_w, rmac_g_r[7:0], rmac_g_r[15:8], rmac_g_r[23:16], rmac_g_r[31:24], rmac_g_r[39:32], rmac_g_r[47:40]};
     wire [159:0] iph_g = {gdip_r[7:0], gdip_r[15:8], gdip_r[23:16], gdip_r[31:24], gsip_r[7:0], gsip_r[15:8], gsip_r[23:16], gsip_r[31:24],
-                          csumg[7:0], csumg[15:8], 8'h2F, 8'd64, 8'h00, 8'h40, 8'h00, 8'h00, totg_r[7:0], totg_r[15:8], 8'h00, 8'h45};
+                          csumg[7:0], csumg[15:8], gproto, 8'd64, 8'h00, 8'h40, 8'h00, 8'h00, totg_r[7:0], totg_r[15:8], 8'h00, 8'h45};
     wire [31:0]  gre = {8'h58, 8'h65, 8'h00, 8'h00};
     wire [111:0] eth_g6 = {8'hDD, 8'h86, eth_g[95:0]};
-    wire [319:0] iph_g6 = {rev16(gdip6_r), rev16(gsip6_r), 8'd64, 8'h2F, totg_r[7:0], totg_r[15:8], 8'h00, 8'h00, 8'h00, 8'h60};   // payload length in totg_r
+    wire [319:0] iph_g6 = {rev16(gdip6_r), rev16(gsip6_r), 8'd64, gproto, totg_r[7:0], totg_r[15:8], 8'h00, 8'h00, 8'h00, 8'h60};   // payload length in totg_r
     wire [95:0]  rt_macs = {rt_mac_w, dmac[7:0], dmac[15:8], dmac[23:16], dmac[31:24], dmac[39:32], dmac[47:40]};
     // ARP reply / neighbour advertisement to the requester (its source MAC), from rt_mac
     wire [95:0]  rp_macs = {rt_mac_w, eth_r[95:48]};
@@ -233,8 +242,15 @@ module frame_edit (
             4'd8: if (!enc) begin n_A = {192'd0, iph_fin, etype_r, rt_macs, vxh}; n_alen = 8'd64 + iplen_r; n_k = l3_r + iplen_r; end
                   else if (v6_r) begin n_A = {64'd0, esp_hdr, iph_fin, etype_r, rt_macs, vxh}; n_alen = 8'd120; n_k = l3_r + 8'd40; end
                   else           begin n_A = {224'd0, esp_hdr, iph_fin[159:0], etype_r, rt_macs, vxh}; n_alen = 8'd100; n_k = l3_r + 8'd20; end
-            4'd11: if (!gv6_r) begin n_A = {320'd0, gre, iph_g, eth_g, vxh}; n_alen = 8'd88; n_k = dcp ? 8'd50 : 8'd0; end
-                   else         begin n_A = {160'd0, gre, iph_g6, eth_g6, vxh}; n_alen = 8'd108; n_k = dcp ? 8'd50 : 8'd0; end
+            4'd11: begin
+                n_k = dcp ? 8'd50 : 8'd0;
+                case ({gv6_r, enc11_r})
+                    2'b00: begin n_A = {320'd0, gre, iph_g, eth_g, vxh}; n_alen = 8'd88; end
+                    2'b01: begin n_A = {192'd0, gre, esp_hdr, iph_g, eth_g, vxh}; n_alen = 8'd104; end
+                    2'b10: begin n_A = {160'd0, gre, iph_g6, eth_g6, vxh}; n_alen = 8'd108; end
+                    default: begin n_A = {32'd0, gre, esp_hdr, iph_g6, eth_g6, vxh}; n_alen = 8'd124; end
+                endcase
+            end
             4'd10: begin
                 if (v6_r) begin
                     if (tag0_r) begin n_A = {304'd0, na_body, 8'hDD, 8'h86, tag, rp_macs}; n_alen = 8'd90; end
@@ -279,7 +295,8 @@ module frame_edit (
             tag0_r <= tag0; v6_r <= is_v6; l3_r <= l3_off; iplen_r <= iplen; etype_r <= etype; iph_r <= iph_in; inner_len_r <= inner_len;
             eth_r <= buf0[95:0]; inner_macs_r <= H[8*50 +: 96]; ns_tgt_r <= H[8*(l3_off + 8'd48) +: 128];
             esp_extra_r <= esp_extra; ietype_r <= H[8*62 +: 16]; onh_r <= is_v6 ? iph_in[8*6 +: 8] : iph_in[8*9 +: 8];
-            esalt_r <= q_esa[127:96]; espi_r <= q_esa[95:64]; eseq_r <= q_esa[63:0];
+            if (act != 4'd11) begin esalt_r <= q_esa[127:96]; espi_r <= q_esa[95:64]; eseq_r <= q_esa[63:0]; end
+            enc11_r <= enc11; gsa_r <= s_sa;
         end
         h2 <= h1 && active && !a_ready && !start;
         if (h2 && !start) begin
@@ -290,7 +307,8 @@ module frame_edit (
                 rip <= s_vtep_ip; rmac <= s_vtep_mac; vni <= s_vni; gsip_r <= s_gsip; gdip_r <= s_gdip; rmac_g_r <= s_rmac;
                 gv6_r <= s_v6; gsip6_r <= s_gsip6; gdip6_r <= s_gdip6;
                 totg_r <= s_v6 ? inner_len_r - 16'd54 : inner_len_r - 16'd14;      // IPv6: payload length (GRE + frame); IPv4: total length
-                csumg1_r <= 20'h4500 + (inner_len_r - 16'd14) + 20'h4000 + 20'h402F + s_gsip[31:16] + s_gsip[15:0] + s_gdip[31:16] + s_gdip[15:0];
+                csumg1_r <= 20'h4500 + (inner_len_r - 16'd14) + 20'h4000 + {12'h40, gproto} + s_gsip[31:16] + s_gsip[15:0] + s_gdip[31:16] + s_gdip[15:0];
+                esalt_r <= q_esa[127:96]; espi_r <= q_esa[95:64]; eseq_r <= q_esa[63:0];   // the session's SA (read address known since H1)
             end
             iph_out_r <= iph_mod;
         end
@@ -305,7 +323,8 @@ module frame_edit (
         if (fire) begin
             ov <= 1'b1; osop <= (out_pos == 16'd0); oeop <= is_last; olb <= is_last ? last_lb : 6'd32; od <= outw; oerr <= in_err;
             if (out_pos == 16'd0) begin
-                oc_esp <= enc; oc_sa <= vid[7:0]; oc_p <= 14'd80 + {6'd0, iplen_r}; oc_len <= out_len[13:0]; oc_nh <= onh_r; oc_seq <= eseq_r; oc_spi <= espi_r; oc_salt <= esalt_r;
+                oc_esp <= enc || enc11_r; oc_sa <= enc11_r ? gsa_r : vid[7:0]; oc_p <= 14'd80 + (enc11_r ? (gv6_r ? 14'd40 : 14'd20) : {6'd0, iplen_r});
+                oc_len <= out_len[13:0]; oc_nh <= enc11_r ? 8'd47 : onh_r; oc_seq <= eseq_r; oc_spi <= espi_r; oc_salt <= esalt_r;
             end
             out_pos <= out_pos + 16'd32; b_lo <= b_lo_n; w_hi <= (b_lo_n + 18'sd31) >>> 5;
             is_last <= (out_pos + 16'd64 >= out_len); amask <= mask_at(out_pos + 16'd32, alen);
@@ -320,6 +339,6 @@ module frame_edit (
         if (start) begin h1 <= 1'b0; h2 <= 1'b0; h2b <= 1'b0; h3 <= 1'b0; end
         if (sync_clr[1] ^ sync_clr[2]) begin cf <= 0; cd <= 0; ce <= 0; cx <= 0; end
     end
-    assign esa_wb = fire && (out_pos == 16'd0) && enc;    // the SA's sequence number advances with every encrypted frame
+    assign esa_wb = fire && (out_pos == 16'd0) && (enc || enc11_r);    // the SA's sequence number advances with every encrypted frame
     assign n_frames = cf; assign n_drop = cd; assign n_encap = ce; assign n_decap = cx;
 endmodule

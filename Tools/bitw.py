@@ -108,8 +108,9 @@ class Tables:
         for i, h in enumerate(hp): self.write(TBL["sa"], base | (17 + i), h)
         self.write(TBL["sa"], base | 21, (int(salt) & 0xFFFFFFFF) << 96 | (int(spi) & 0xFFFFFFFF) << 64 | 1 << 63)
         self.st["sa"][str(idx)] = dict(key=key, salt=int(salt), spi=int(spi), seq=int(seq)); self.save()
-    def session(self, idx, vtep_ip="0.0.0.0", vtep_mac="00:00:00:00:00:00", vni=0, rmac="00:00:00:00:00:00", gre_sip="0.0.0.0", gre_dip="0.0.0.0", delete=False):
-        """mirror session: VXLAN to vtep (mirror L3VNI vni, inner dst = the target leaf's rmac), then GRE from gre_sip to gre_dip (both IPv4 or both IPv6)"""
+    def session(self, idx, vtep_ip="0.0.0.0", vtep_mac="00:00:00:00:00:00", vni=0, rmac="00:00:00:00:00:00", gre_sip="0.0.0.0", gre_dip="0.0.0.0", sa=None, delete=False):
+        """mirror session: VXLAN to vtep (mirror L3VNI vni, inner dst = the target leaf's rmac), then GRE from gre_sip to gre_dip (both IPv4
+        or both IPv6); with sa the GRE is ESP-protected (transport mode, next header 47) with that SA, the collector decrypts"""
         base = (int(idx) & 15) << 2
         if delete:
             for w in range(4): self.write(TBL["sess"], base | w, 0)
@@ -118,9 +119,9 @@ class Tables:
         if a.version != b.version: sys.exit(f"session {idx}: GRE source {gre_sip} and destination {gre_dip} differ in IP version")
         v6 = a.version == 6
         self.write(TBL["sess"], base, (0 if v6 else int(b) << 96 | int(a) << 64) | ip2int(vtep_ip) << 32 | (vni & 0xFFFFFF) << 8 | int(v6))
-        self.write(TBL["sess"], base | 1, mac2int(rmac) << 80 | mac2int(vtep_mac) << 32)
+        self.write(TBL["sess"], base | 1, mac2int(rmac) << 80 | mac2int(vtep_mac) << 32 | ((int(sa) & 255) << 1 | 1 if sa is not None else 0))
         self.write(TBL["sess"], base | 2, int(a) if v6 else 0); self.write(TBL["sess"], base | 3, int(b) if v6 else 0)
-        self.st["sess"][str(idx)] = dict(vtep_ip=vtep_ip, vtep_mac=vtep_mac, vni=vni, rmac=rmac, gre_sip=gre_sip, gre_dip=gre_dip); self.save()
+        self.st["sess"][str(idx)] = dict(vtep_ip=vtep_ip, vtep_mac=vtep_mac, vni=vni, rmac=rmac, gre_sip=gre_sip, gre_dip=gre_dip, sa=sa); self.save()
     # ---- entries ----
     def vlan(self, vid, valid=1, l3=0, punt=0, vrf=0, l2vni=0, svi="0.0.0.0", flood=None):
         """flood = start slot of the VLAN's flood list (table 12); None = the list programmed with flood() for this VLAN, if any"""
@@ -331,7 +332,7 @@ def main():
     ap.add_argument("--sa-del", type=int, metavar="IDX", dest="sa_del")
     ap.add_argument("--mirror-rule", nargs="+", metavar="X", dest="mrule", help="IDX [side=nic|fabric|any ver=0|4|6 src=IP/LEN dst=IP/LEN proto=N sport=N dport=N vni=N action=mirror|encrypt idx=N]")
     ap.add_argument("--mirror-rule-del", type=int, metavar="IDX", dest="mrule_del")
-    ap.add_argument("--mirror-session", nargs=7, metavar=("IDX", "VTEPIP", "VTEPMAC", "VNI", "RMAC", "GRESRC", "GREDST"), dest="msess")
+    ap.add_argument("--mirror-session", nargs="+", metavar="X", dest="msess", help="IDX VTEPIP VTEPMAC VNI RMAC GRESRC GREDST [SA]  (SA: ESP-protect the GRE with that SA)")
     ap.add_argument("--mirror-session-del", type=int, metavar="IDX", dest="msess_del")
     ap.add_argument("--punt-limit", type=int, dest="plim", metavar="PPS", help="punt rate limit per side, frames/s (0 = off)")
     ap.add_argument("--tables-clear", action="store_true", dest="tclear", help="zero all tables")
@@ -405,7 +406,7 @@ def main():
     if a.sa: tb.sa(int(a.sa[0], 0), a.sa[1], int(a.sa[2], 0), int(a.sa[3], 0)); did_tables = True
     if a.sa_del is not None: tb.sa(a.sa_del, delete=True); did_tables = True
     if a.mrule_del is not None: tb.acl(a.mrule_del, delete=True); did_tables = True
-    if a.msess: tb.session(int(a.msess[0], 0), a.msess[1], a.msess[2], int(a.msess[3], 0), a.msess[4], a.msess[5], a.msess[6]); did_tables = True
+    if a.msess: tb.session(int(a.msess[0], 0), a.msess[1], a.msess[2], int(a.msess[3], 0), a.msess[4], a.msess[5], a.msess[6], int(a.msess[7], 0) if len(a.msess) > 7 else None); did_tables = True
     if a.msess_del is not None: tb.session(a.msess_del, delete=True); did_tables = True
     if a.activity: m, r = tb.activity(); print(f"active MACs: {m}\nactive /32 routes: {r}"); did_tables = True
     if a.learn: print(f"learned: {tb.learn()}"); did_tables = True

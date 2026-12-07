@@ -234,7 +234,8 @@ class Mirror:
                         if n and oif in k.l3:
                             d = k.l3[oif]; rip = k.fdb_remote.get((d["vxlan"], n[0]))
                             if rip:
-                                ent = dict(vtep_ip=rip, vtep_mac=k.underlay_mac(rip) or ZERO_MAC, vni=d["vni"], rmac=n[0], gre_sip=gsrc, gre_dip=str(tgt)); break
+                                ent = dict(vtep_ip=rip, vtep_mac=k.underlay_mac(rip) or ZERO_MAC, vni=d["vni"], rmac=n[0], gre_sip=gsrc, gre_dip=str(tgt), sa=s.get("sa")); break
+                if ent and ent["sa"] is not None and str(int(ent["sa"])) not in mc.get("sas", {}): k.warn.append(f"mirror session {sid}: SA {ent['sa']} not configured"); ent = None
                 if ent: want["sess"][str(int(sid))] = ent
                 else: k.warn.append(f"mirror session {sid}: target {tgt} not reachable through an L3VNI -> not mirrored")
             for sid, sa in mc.get("sas", {}).items():                           # ESP SAs: {"key": 64 hex, "salt": N, "spi": N}; spi & 255 == index
@@ -294,7 +295,7 @@ class Mirror:
         for t in ("acl", "sess", "sa", "route", "default", "route6", "default6", "mac", "vni", "flood", "vlan", "nh", "vtep"):
             for key in list(cur[t]):
                 if key not in want[t]: chg(t, key, cur[t][key], delete=True)
-        for t in ("vtep", "nh", "flood", "vlan", "vni", "mac", "route", "default", "route6", "default6", "sess", "sa", "acl"):
+        for t in ("vtep", "nh", "flood", "vlan", "vni", "mac", "route", "default", "route6", "default6", "sa", "sess", "acl"):
             for key, v in want[t].items():
                 if key not in cur[t] or not same(cur[t][key], v):
                     try: chg(t, key, v)
