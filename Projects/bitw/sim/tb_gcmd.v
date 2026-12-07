@@ -1,0 +1,78 @@
+`timescale 1ns/1ps
+// gcm_rx against the Python reference (sim/vec_espd.txt): ESP frames (some with a corrupted ICV) and the same frames with
+// a foreign SPI (pass through untouched), back to back with random output back-pressure.
+module tb_gcmd;
+    reg clk = 0; always #3.1 clk = ~clk;
+    reg rk_we = 0; reg [5:0] rk_sa = 0; reg [3:0] rk_st = 0; reg [127:0] rk_d = 0;
+    reg sa_we = 0; reg [5:0] sa_wa = 0; reg [2:0] sa_ws = 0; reg [127:0] sa_wd = 0;
+    reg iv = 0, isop = 0, ieop = 0, ierr = 0; reg [5:0] ilb = 0; reg [255:0] id = 0; wire irdy;
+    wire ov, osop, oeop, oerr; wire [5:0] olb; wire [255:0] od; reg ordy = 0; wire [31:0] nf, ne, nb, dbg;
+    wire sb_esp, sb_ok; wire [7:0] sb_nh; wire [1:0] sb_pad; wire [5:0] sb_sa;
+    gcm_rx #(.SAW(6)) g (.clk(clk), .rk_we(rk_we), .rk_sa(rk_sa), .rk_st(rk_st), .rk_d(rk_d), .sa_we(sa_we), .sa_wa(sa_wa), .sa_ws(sa_ws), .sa_wd(sa_wd),
+                         .iv(iv), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id), .irdy(irdy),
+                         .ov(ov), .osop(osop), .oeop(oeop), .oerr(oerr), .olb(olb), .od(od), .sb_esp(sb_esp), .sb_ok(sb_ok), .sb_nh(sb_nh), .sb_pad(sb_pad), .sb_sa(sb_sa), .ordy(ordy),
+                         .n_frames(nf), .n_esp(ne), .n_bad(nb), .dbg(dbg));
+    always @(negedge clk) ordy = ($random & 3) != 0;
+    function [127:0] bswap; input [127:0] x; integer i; begin for (i = 0; i < 16; i = i + 1) bswap[8*i +: 8] = x[8*(15-i) +: 8]; end endfunction
+    reg [7:0] eb [0:131071]; integer eb_w = 0, eb_r = 0;
+    integer elen [0:255]; reg eesp [0:255]; reg eok [0:255]; reg [7:0] enh [0:255]; reg [1:0] epad [0:255]; reg [5:0] esa [0:255]; integer el_w = 0, el_r = 0;
+    integer nerr = 0, nrecv = 0, rpos = 0; reg inf = 0;
+    always @(posedge clk) if (ov && ordy) begin
+        if (osop && inf) begin nerr = nerr + 1; $display("sop inside a frame"); end
+        if (!osop && !inf) begin nerr = nerr + 1; $display("word outside a frame"); end
+        inf = !oeop;
+        begin : chk integer k; for (k = 0; k < 32; k = k + 1) if (!oeop || k < olb) begin
+            if (eb_r < eb_w && od[8*k +: 8] !== eb[eb_r]) begin nerr = nerr + 1; if (nerr < 12) $display("t=%0t frame %0d byte %0d: got %h exp %h", $time, nrecv, rpos, od[8*k +: 8], eb[eb_r]); end
+            eb_r = eb_r + 1; rpos = rpos + 1;
+        end end
+        if (oeop) begin
+            if (el_r < el_w) begin
+                if (rpos != elen[el_r]) begin nerr = nerr + 1; if (nerr < 12) $display("frame %0d: length %0d exp %0d", nrecv, rpos, elen[el_r]); end
+                if (sb_esp !== eesp[el_r] || (eesp[el_r] && (sb_ok !== eok[el_r] || oerr !== !eok[el_r] || (eok[el_r] && (sb_nh !== enh[el_r] || sb_pad !== epad[el_r] || sb_sa !== esa[el_r])))) || (!eesp[el_r] && oerr))
+                    begin nerr = nerr + 1; if (nerr < 12) $display("frame %0d: sideband esp %b ok %b err %b nh %h pad %0d sa %0d  exp esp %b ok %b nh %h pad %0d sa %0d", nrecv, sb_esp, sb_ok, oerr, sb_nh, sb_pad, sb_sa, eesp[el_r], eok[el_r], enh[el_r], epad[el_r], esa[el_r]); end
+                eb_r = eb_r - rpos + elen[el_r]; el_r = el_r + 1;
+            end
+            nrecv = nrecv + 1; rpos = 0;
+        end
+    end
+    integer fd, n, i, r;
+    reg [7:0] vsa; reg [255:0] vkey; reg [31:0] vsalt, vspi; reg [7:0] viplen, vok, vnh, vpad; reg [15:0] vlin, vlout;
+    reg [12399:0] vfr, vout; reg [1919:0] vrk; reg [511:0] vhp;
+    reg [7:0] fb [0:1600]; integer flen;
+    task send; input esp; input integer olen; integer pos, m; begin
+        for (m = 0; m < olen; m = m + 1) begin eb[eb_w] = esp ? vout[8*(olen-1-m) +: 8] : fb[m]; eb_w = eb_w + 1; end
+        elen[el_w] = olen; eesp[el_w] = esp; eok[el_w] = vok[0]; enh[el_w] = vnh; epad[el_w] = vpad[1:0]; esa[el_w] = n; el_w = el_w + 1;
+        pos = 0;
+        while (pos < flen) begin
+            @(negedge clk); iv = 1; isop = (pos == 0); ieop = (flen - pos <= 32); ilb = ieop ? flen - pos : 32;
+            for (m = 0; m < 32; m = m + 1) id[8*m +: 8] = (pos + m < flen) ? fb[pos + m] : 8'hAA;
+            @(posedge clk); while (!irdy) @(posedge clk);
+            pos = pos + 32;
+        end
+        @(negedge clk); iv = 0; isop = 0; ieop = 0;
+    end endtask
+    initial begin
+        fd = $fopen("sim/vec_espd.txt", "r");
+        if (fd == 0) begin $display("no vectors"); $finish; end
+        repeat (3) @(negedge clk);
+        for (n = 0; n < 48; n = n + 1) begin
+            r = $fscanf(fd, "%h %h %h %h %h %h %h %h %h %h %h %h %h %h", vsa, vkey, vsalt, vspi, viplen, vlin, vfr, vok, vlout, vout, vnh, vpad, vrk, vhp);
+            if (r != 14) begin $display("vector %0d: %0d fields", n, r); $finish; end
+            flen = vlin;
+            for (i = 0; i < flen; i = i + 1) fb[i] = vfr[8*(flen-1-i) +: 8];
+            for (i = 0; i < 15; i = i + 1) begin @(negedge clk); rk_we = 1; rk_sa = n; rk_st = i; rk_d = bswap(vrk[1919 - 128*i -: 128]); end
+            @(negedge clk); rk_we = 0;
+            @(negedge clk); sa_we = 1; sa_wa = n; sa_ws = 0; sa_wd = {vsalt, vspi, 1'b1, 63'd0};
+            for (i = 1; i <= 4; i = i + 1) begin @(negedge clk); sa_we = 1; sa_wa = n; sa_ws = i; sa_wd = vhp[511 - 128*(i-1) -: 128]; end
+            @(negedge clk); sa_we = 0;
+            send(1, vlout);
+            if (n % 3 == 1) begin                                                       // foreign SPI: not ours, passes untouched
+                fb[64 + viplen + 2] = fb[64 + viplen + 2] ^ 8'h80; send(0, flen); fb[64 + viplen + 2] = fb[64 + viplen + 2] ^ 8'h80;
+            end
+        end
+        repeat (400) @(negedge clk);
+        $display("frames sent %0d received %0d (esp %0d bad %0d) errors %0d | stalls %0d ghash fifo %0d out fifo %0d", el_w, nrecv, ne, nb, nerr, dbg[31:16], dbg[15:8], dbg[6:0]);
+        if (nerr == 0 && nrecv == el_w && nb == 6) $display("PASS"); else $display("FAIL");
+        $finish;
+    end
+endmodule

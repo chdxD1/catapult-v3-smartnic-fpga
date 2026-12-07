@@ -13,10 +13,10 @@ module tb_chain;
     // source
     reg sv = 0, ssop = 0, seop = 0; reg [5:0] slb = 32; reg [255:0] sd = 0;
     wire cv, csop, ceop, cerr, en_x, en_h; wire [5:0] clb; wire [255:0] cd; wire [198:0] dx, dh; wire [31:0] cn [0:8];
-    fwd #(.SIDE_N(1)) fw (.clk(clk_a), .clr(1'b0), .fwd_en(1'b1), .punt_en(1'b1), .resp_en(1'b1), .plim(32'd0), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
+    fwd #(.SIDE_N(1)) fw (.clk(clk_a), .clr(1'b0), .fwd_en(1'b1), .punt_en(1'b1), .resp_en(1'b1), .mirror_en(1'b0), .plim(32'd0), .gw_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
         .tw_we(tw_we), .tw_sel(tw_sel), .tw_addr(tw_addr), .tw_data(tw_data), .iv(sv), .isop(ssop), .ieop(seop), .ierr(1'b0), .ilb(slb), .id(sd),
         .ov(cv), .osop(csop), .oeop(ceop), .oerr(cerr), .olb(clb), .od(cd), .en_x(en_x), .en_h(en_h), .desc_x(dx), .desc_h(dh),
-        .n_punt(cn[0]), .n_inject(cn[1]), .n_flood(cn[2]), .n_l2(cn[3]), .n_l3(cn[4]), .n_drop(cn[5]), .n_dcp(cn[6]), .n_miss(cn[7]), .n_resp(), .n_rlim(), .dbg(cn[8]));
+        .n_punt(cn[0]), .n_inject(cn[1]), .n_flood(cn[2]), .n_l2(cn[3]), .n_l3(cn[4]), .n_drop(cn[5]), .n_dcp(cn[6]), .n_miss(cn[7]), .n_resp(), .n_rlim(), .n_mirror(), .en_m(), .desc_m(), .dbg(cn[8]));
     wire xv, xsop, xeop, xerr, xrdy; wire [5:0] xlb; wire [255:0] xd; wire [198:0] xdesc; wire [31:0] x_in, x_drop, x_lvl, x_out;
     wire hv, hsop, heop, herr, hrdy; wire [5:0] hlb; wire [255:0] hd; wire [198:0] hdesc; wire [31:0] h_in, h_drop, h_lvl, h_out;
     fw_fifo fx (.wclk(clk_a), .wclr(1'b0), .arst(1'b0), .iv(cv && en_x), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(dx), .n_in(x_in), .n_drop(x_drop), .n_level(x_lvl),
@@ -36,7 +36,7 @@ module tb_chain;
                .ov(av), .osop(asop), .oeop(aeop), .oerr(aerr), .olb(alb), .od(ad), .odesc(adesc), .ordy(ardy));
     wire ev, esop, eeop, eerr, erdy; wire [5:0] elb; wire [255:0] ed; wire [31:0] e_f, e_drop, e_enc, e_dec;
     frame_edit fe (.clk(clk_b), .clr(1'b0), .iv(av), .isop(asop), .ieop(aeop), .ierr(aerr), .ilb(alb), .id(ad), .idesc(adesc[185:0]), .irdy(ardy),
-                   .my_mac(48'h02CA7A000001), .rt_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0),
+                   .my_mac(48'h02CA7A000001), .rt_mac(GW), .my_ip(MYIP), .ctl_vid(12'd4000), .ctl_pcp(3'd0), .tw_we(1'b0), .tw_sel(4'd0), .tw_addr(16'd0), .tw_data(128'd0),
                    .ov(ev), .osop(esop), .oeop(eeop), .oerr(eerr), .olb(elb), .od(ed), .ordy(erdy), .n_frames(e_f), .n_drop(e_drop), .n_encap(e_enc), .n_decap(e_dec));
     wire gb_v; wire [263:0] gb_d; wire gb_pop; wire [31:0] txb_nf;
     tx_mac txb (.clk(clk_b), .iv(ev), .isop(esop), .ieop(eeop), .ierr(eerr), .ilb(elb), .id(ed), .irdy(erdy), .pause_req(1'b0), .pause_quanta(16'd0), .hold_req(1'b0), .hold_quanta(16'd0), .quantum_cycles(4'd2), .src_mac(48'h02CA7A000001),

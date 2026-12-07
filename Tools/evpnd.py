@@ -136,8 +136,8 @@ class Kernel:
         return n[0] if n else None
 
 class Mirror:
-    def __init__(self, tables, dry=False, verbose=False):
-        self.tb = tables; self.dry = dry; self.verbose = verbose
+    def __init__(self, tables, dry=False, verbose=False, mirror_file=None):
+        self.tb = tables; self.dry = dry; self.verbose = verbose; self.mirror_file = mirror_file
         self.vtep_idx = {v["ip"]: int(k) for k, v in tables.st["vtep"].items()}
         self.nh_idx = {(v["type"], v["vid"], v["dmac"], v["vtep"], v["vni"]): int(k) for k, v in tables.st["nh"].items()}
         self.probed = {}
@@ -150,7 +150,7 @@ class Mirror:
 
     def desired(self, k):
         """compute the wanted contents of every table from a kernel snapshot"""
-        want = {t: {} for t in ("vlan", "mac", "vni", "vtep", "route", "default", "route6", "default6", "nh", "flood")}
+        want = {t: {} for t in ("vlan", "mac", "vni", "vtep", "route", "default", "route6", "default6", "nh", "flood", "sess", "acl")}
         nh_keys = {}   # next hops used this round; indices stay stable across rounds (table slot 0 = punt)
         def nh(typ, vid=0, dmac=ZERO_MAC, vtep=0, vni=0):
             if typ == "punt": return 0
@@ -212,6 +212,41 @@ class Mirror:
             want[t][key] = dict(nh=nh("remote", vtep=self.vtep(rip, want), vni=d["vni"], dmac=dmac) if rip else nh("local", vid=d["vid"], dmac=dmac))
         for (typ, vid, dmac, vtep, vni), idx in nh_keys.items():
             want["nh"][str(idx)] = dict(type=typ, vid=vid, dmac=dmac, vtep=vtep, vni=vni)
+        # mirroring: sessions (target behind an L3VNI, resolved like a route: VRF route -> gateway -> neighbour -> remote VTEP)
+        # and rules (--mirror FILE: {"sessions": {"1": {"target": IP, "vrf": NAME, "gre_src": IP}}, "rules": [{"session": 1,
+        # "from": "nic"|"fabric"|"any", "vni": N, "ip": 4|6, "src": "a/len", "dst": "a/len", "proto": N, "sport": N, "dport": N}]})
+        if self.mirror_file:
+            try: mc = json.load(open(self.mirror_file))
+            except Exception as e: mc = {}; k.warn.append(f"mirror config {self.mirror_file}: {e}")
+            vrf_idx_by_name = {k.name[i]: k.vrf_idx[t] for i, t in k.vrf_table.items() if t in k.vrf_idx}
+            for sid, s in mc.get("sessions", {}).items():
+                tgt = ipaddress.ip_address(s["target"]); vrfi = vrf_idx_by_name.get(s.get("vrf"))
+                if vrfi is None: k.warn.append(f"mirror session {sid}: VRF {s.get('vrf')} unknown"); continue
+                best = None
+                for vrf, net, hops, typ in k.routes:
+                    if vrf == vrfi and net.version == tgt.version and tgt in net and (best is None or net.prefixlen > best[0].prefixlen): best = (net, hops)
+                ent = None
+                if best:
+                    for gw, oif in best[1]:
+                        n = k.neigh.get((oif, gw)) if gw else None
+                        if n and oif in k.l3:
+                            d = k.l3[oif]; rip = k.fdb_remote.get((d["vxlan"], n[0]))
+                            if rip:
+                                ent = dict(vtep_ip=rip, vtep_mac=k.underlay_mac(rip) or ZERO_MAC, vni=d["vni"], rmac=n[0], gre_sip=s.get("gre_src", k.my_ip), gre_dip=str(tgt)); break
+                if ent: want["sess"][str(int(sid))] = ent
+                else: k.warn.append(f"mirror session {sid}: target {tgt} not reachable through an L3VNI -> not mirrored")
+            idx = 0
+            for r in mc.get("rules", []):
+                if str(int(r.get("session", 0))) not in want["sess"]: continue
+                sides = ["nic", "fabric"] if r.get("from", "any") == "any" and r.get("vni") is not None else [r.get("from", "any")]
+                for side in sides:
+                    vni = r.get("vni")
+                    if vni is not None and side == "nic":                   # the NIC side matches the VLAN id of the VNI
+                        vid = next((d["vid"] for d in k.l2.values() if d["vni"] == vni), None)
+                        if vid is None: k.warn.append(f"mirror rule: VNI {vni} has no VLAN here"); continue
+                        vni = vid
+                    want["acl"][str(idx)] = dict(side=side, ver={0: 0, 4: 1, 6: 2}[int(r.get("ip", 0))], src=r.get("src"), dst=r.get("dst"), proto=r.get("proto"),
+                                                 sport=r.get("sport"), dport=r.get("dport"), vni=vni, sess=int(r["session"])); idx += 1
         self.nh_idx = dict(nh_keys)   # forget unused next hops
         for i, v in want["vtep"].items():
             m = k.underlay_mac(v["ip"])
@@ -246,11 +281,13 @@ class Mirror:
             elif t == "route6":
                 vrf, pfx = key.split("/", 1); tb.route6(int(vrf), pfx, v.get("nh", 0), delete=delete)
             elif t == "default6": tb.default6(int(key), v.get("nh", 0), delete=delete)
-        # deletes first (routes before next hops, MACs before VTEPs), then adds (VTEPs and next hops before their users)
-        for t in ("route", "default", "route6", "default6", "mac", "vni", "flood", "vlan", "nh", "vtep"):
+            elif t == "sess": tb.session(int(key), **({} if delete else v), delete=delete)
+            elif t == "acl": tb.acl(int(key), **({} if delete else v), delete=delete)
+        # deletes first (routes before next hops, MACs before VTEPs, rules before sessions), then adds (VTEPs, next hops, sessions before their users)
+        for t in ("acl", "sess", "route", "default", "route6", "default6", "mac", "vni", "flood", "vlan", "nh", "vtep"):
             for key in list(cur[t]):
                 if key not in want[t]: chg(t, key, cur[t][key], delete=True)
-        for t in ("vtep", "nh", "flood", "vlan", "vni", "mac", "route", "default", "route6", "default6"):
+        for t in ("vtep", "nh", "flood", "vlan", "vni", "mac", "route", "default", "route6", "default6", "sess", "acl"):
             for key, v in want[t].items():
                 if key not in cur[t] or not same(cur[t][key], v):
                     try: chg(t, key, v)
@@ -268,6 +305,7 @@ def main():
     ap.add_argument("--learn-poll", type=float, default=0.5, dest="lpoll", help="learn FIFO poll interval (s, 0 = off)")
     ap.add_argument("--resp", type=int, choices=(0, 1), default=1, help="ARP/ND responder for the anycast gateway in the card (default on)")
     ap.add_argument("--punt-limit", type=int, default=50000, dest="plim", metavar="PPS", help="punt rate limit per side, frames/s (0 = off)")
+    ap.add_argument("--mirror", metavar="FILE", dest="mirror", help="mirror sessions and rules (JSON, re-read on every sync; see Mirror.desired)")
     a = ap.parse_args()
     b = bitw.t.Bar0(bitw.t.find_device())
     if b.rd(0x40) != bitw.SYSID: sys.exit(f"sysid 0x{b.rd(0x40):08x}: not the bitw bitstream")
@@ -277,12 +315,12 @@ def main():
     # content is never parsed); pyroute2's bound socket blocked for minutes in get() after select() had reported it readable
     ev = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0); ev.bind((0, 0x1 | 0x4 | 0x10 | 0x40 | 0x100 | 0x400)); ev.setblocking(False)
     ipr = IPRoute()                                           # dumps only
-    mir = Mirror(tb, a.dry, a.verbose); first = True; next_learn = next_refresh = time.time() + 1.0
+    mir = Mirror(tb, a.dry, a.verbose, a.mirror); first = True; next_learn = next_refresh = time.time() + 1.0
     while True:
         k = Kernel(ipr, a.myip, a.ctlvid, a.verbose)
         if first:
             if not a.dry:
-                tb.load({"gw_mac": k.gw_mac, "my_ip": k.my_ip, "ctl": [k.ctl_vid, 0], "punt": 1, "fwd": 1, "resp": a.resp, "punt_limit": a.plim}, b)
+                tb.load({"gw_mac": k.gw_mac, "my_ip": k.my_ip, "ctl": [k.ctl_vid, 0], "punt": 1, "fwd": 1, "resp": a.resp, "punt_limit": a.plim, "mirror": 1 if a.mirror else 0}, b)
             log(f"gateway MAC {k.gw_mac}  VTEP IP {k.my_ip}  control VLAN {k.ctl_vid} on {k.name[k.ctl]}  VRFs {k.vrf_idx}  "
                 f"L2 BDs {[(k.name[b], d['vid'], d['vni']) for b, d in k.l2.items()]}  L3VNIs {[(k.name[b], d['vni'], d['vrf']) for b, d in k.l3.items()]}")
             first = False

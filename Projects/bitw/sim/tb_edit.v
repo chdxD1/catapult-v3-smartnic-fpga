@@ -4,12 +4,15 @@ module tb_edit;
     reg clk = 0; always #2.5 clk = ~clk;
     reg iv = 0, isop = 0, ieop = 0, ierr = 0; reg [5:0] ilb = 32; reg [255:0] id = 0; reg [185:0] idesc = 0;
     wire irdy; reg ordy = 1;
+    reg tw_we = 0; reg [3:0] tw_sel = 0; reg [15:0] tw_addr = 0; reg [127:0] tw_data = 0;
+    task tw; input [3:0] sel; input [15:0] addr; input [127:0] data; begin @(negedge clk); tw_we = 1; tw_sel = sel; tw_addr = addr; tw_data = data; @(negedge clk); tw_we = 0; end endtask
+    reg [31:0] s_gdip [0:15], s_gsip [0:15], s_vip [0:15]; reg [23:0] s_vni [0:15]; reg [47:0] s_rmac [0:15], s_vmac [0:15];   // mirror sessions (table 14)
     wire ov, osop, oeop, oerr; wire [5:0] olb; wire [255:0] od; wire [31:0] nf, nd, ne, nx;
     localparam [47:0] MYMAC = 48'h02CA7A000010, RTMAC = 48'h02CA7A0000AA;
     localparam [31:0] MYIP = 32'hC0A85A01;
     localparam [11:0] CVID = 12'd4000; localparam [2:0] CPCP = 3'd0;
     frame_edit dut (.clk(clk), .clr(1'b0), .iv(iv), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id), .idesc(idesc), .irdy(irdy),
-                    .my_mac(MYMAC), .rt_mac(RTMAC), .my_ip(MYIP), .ctl_vid(CVID), .ctl_pcp(CPCP),
+                    .my_mac(MYMAC), .rt_mac(RTMAC), .my_ip(MYIP), .ctl_vid(CVID), .ctl_pcp(CPCP), .tw_we(tw_we), .tw_sel(tw_sel), .tw_addr(tw_addr), .tw_data(tw_data),
                     .ov(ov), .osop(osop), .oeop(oeop), .oerr(oerr), .olb(olb), .od(od), .ordy(ordy), .n_frames(nf), .n_drop(nd), .n_encap(ne), .n_decap(nx));
     always @(posedge clk) ordy <= ($random & 3) != 0;
     reg acc = 0; always @(posedge clk) acc <= iv && irdy;
@@ -35,10 +38,11 @@ module tb_edit;
         end
     endtask
     task send; input integer len; input integer istag; input integer v6; input integer dcp; input integer act; input integer vid; input integer pcp; input [31:0] rip; input [47:0] rmac; input [23:0] vni; input [47:0] dmac; input integer err;
-        integer m, pos, k, l3, ipl, inner, a, wd; reg [15:0] ck;
+        integer m, pos, k, l3, ipl, inner, a, wd, ss; reg [15:0] ck;
         begin
             for (m = 0; m < len; m = m + 1) fb[m] = $random;
             if (dcp) istag = 0;
+            ss = vid & 15;
             l3 = dcp ? 64 : (istag ? 18 : 14);
             if (istag) begin fb[12] = 8'h81; fb[13] = 0; fb[14] = 8'h60 | ((100 >> 8) & 15); fb[15] = 100; end
             if (v6) begin fb[l3-2] = 8'h86; fb[l3-1] = 8'hDD; fb[l3] = 8'h60; fb[l3+7] = 8'd64; ipl = 40; end
@@ -69,6 +73,18 @@ module tb_edit;
                     pos = pos + ipl;
                     for (m = l3 + ipl; m < len; m = m + 1) ob[pos + m - l3 - ipl] = fb[m];
                     olen = pos + len - l3 - ipl;
+                end
+                11: begin
+                    k = dcp ? 50 : 0; inner = len - k + 38;
+                    put_vxh(0, inner, s_vip[ss], s_vmac[ss], s_vni[ss]);
+                    for (m = 0; m < 6; m = m + 1) begin ob[50+m] = s_rmac[ss][8*(5-m) +: 8]; ob[56+m] = RTMAC[8*(5-m) +: 8]; end
+                    ob[62] = 8'h08; ob[63] = 8'h00;
+                    ob[64] = 8'h45; ob[65] = 0; ob[66] = (inner - 14) >> 8; ob[67] = (inner - 14) & 255; ob[68] = 0; ob[69] = 0; ob[70] = 8'h40; ob[71] = 0; ob[72] = 64; ob[73] = 47; ob[74] = 0; ob[75] = 0;
+                    for (m = 0; m < 4; m = m + 1) begin ob[76+m] = s_gsip[ss][8*(3-m) +: 8]; ob[80+m] = s_gdip[ss][8*(3-m) +: 8]; end
+                    ck = csum16(64, 20); ob[74] = ck[15:8]; ob[75] = ck[7:0];
+                    ob[84] = 0; ob[85] = 0; ob[86] = 8'h65; ob[87] = 8'h58;
+                    for (m = k; m < len; m = m + 1) ob[88 + m - k] = fb[m];
+                    olen = 88 + len - k;
                 end
                 10: begin
                     for (m = 0; m < 6; m = m + 1) begin ob[m] = fb[6+m]; ob[6+m] = RTMAC[8*(5-m) +: 8]; end
@@ -127,10 +143,14 @@ module tb_edit;
     integer t, len, tg, v6, act, gap, dcp;
     initial begin
         repeat (3) @(posedge clk);
+        for (t = 0; t < 16; t = t + 1) begin
+            s_gdip[t] = $random; s_gsip[t] = $random; s_vip[t] = $random; s_vni[t] = $random; s_rmac[t] = {$random, $random}; s_vmac[t] = {$random, $random};
+            tw(14, {t[14:0], 1'b0}, {s_gdip[t], s_gsip[t], s_vip[t], s_vni[t], 8'd0}); tw(14, {t[14:0], 1'b1}, {s_rmac[t], s_vmac[t], 32'd0});
+        end
         for (t = 0; t < 1200; t = t + 1) begin
-            len = 64 + (($random & 32'h7fffffff) % 1451); tg = $random & 1; v6 = $random & 1; act = ($random & 32'h7fffffff) % 11; dcp = 0;
+            len = 64 + (($random & 32'h7fffffff) % 1451); tg = $random & 1; v6 = $random & 1; act = ($random & 32'h7fffffff) % 12; dcp = 0;
             if (act == 10 && len < 90) len = 90;
-            if ((act == 7 || act == 8) && ($random & 1)) begin dcp = 1; if (len < 110) len = 110; end
+            if ((act == 7 || act == 8 || act == 11) && ($random & 1)) begin dcp = 1; if (len < 110) len = 110; end
             if ((act == 6 || act == 9) && len < 70) len = 70;
             if (act != 1) begin fl[fi] = len; fa[fi] = act; ft[fi] = tg; f6[fi] = v6; fdc[fi] = dcp; fi = fi + 1; end
             send(len, tg, v6, dcp, act, ($random & 1) ? (($random & 32'h7fffffff) % 4094 + 1) : 0, $random & 7, $random, {$random, $random}, $random & 24'hFFFFFF, {$random, $random} & 48'hFEFFFFFFFFFF, (($random & 31) == 0));

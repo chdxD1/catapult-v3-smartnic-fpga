@@ -25,18 +25,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("qsfp40am", os.path.join(HERE, "qsfp40am.py"))
 q = importlib.util.module_from_spec(spec); spec.loader.exec_module(q)
 t = q.t
-SYSID = int(os.environ.get("BITW_SYSID", "0xCA7A0011"), 0)        # BITW_SYSID=0xCA7A000E to drive an older bitstream (tables may differ)
+SYSID = int(os.environ.get("BITW_SYSID", "0xCA7A0012"), 0)        # BITW_SYSID=0xCA7A000E to drive an older bitstream (tables may differ)
 SIDE = {"n": 0x400, "q": 0x800}
 CAP = {"n": 0x10000, "q": 0x20000}
 RATE = {"n": 201.416, "q": 161.133}
 REG = {"lctl": 0x00, "lstat": 0x10, "freq": 0x20, "am": 0x60, "bad": 0xA0, "blk": 0xE0, "align": 0x120, "amg": 0x130,
        "rxf": 0x140, "rxcrc": 0x150, "rxctrl": 0x160, "rxshort": 0x170, "fin": 0x180, "fdrop": 0x190, "flvl": 0x1A0, "fout": 0x1B0,
        "txf": 0x1C0, "txpz": 0x1D0, "txg": 0x1E0, "fl2": 0x1F0, "fdrp": 0x200, "fl3": 0x210, "fdcp": 0x220, "fmiss": 0x230, "txdbg": 0x240, "ffdbg": 0x250,
-       "punt": 0x260, "inject": 0x270, "flood": 0x280, "ef": 0x290, "edrop": 0x2A0, "eenc": 0x2B0, "edec": 0x2C0, "fdbg": 0x2D0, "rcop": 0x2E0, "rdrop": 0x2F0, "resp": 0x300, "rlim": 0x310}
+       "punt": 0x260, "inject": 0x270, "flood": 0x280, "ef": 0x290, "edrop": 0x2A0, "eenc": 0x2B0, "edec": 0x2C0, "fdbg": 0x2D0, "rcop": 0x2E0, "rdrop": 0x2F0, "resp": 0x300, "rlim": 0x310, "mir": 0x320, "min": 0x330, "mdrop": 0x340}
 GLB = {"plimn": 0x60, "plimq": 0x70, "gwmaclo": 0xC0, "gwmachi": 0xD0, "ctl": 0xE0, "hin": 0xF0, "hdrop": 0x100, "hlvl": 0x110, "hout": 0x120,
        "myip": 0x130, "twaddr": 0x140, "twd0": 0x150, "twd1": 0x160, "twd2": 0x170, "twd3": 0x190, "twgo": 0x1A0,
        "actaddr": 0x1B0, "actctl": 0x1C0, "actq": 0x1D0, "learnhi": 0x1E0, "learnlo": 0x1F0}
-TBL = {"vlan": 0, "mac0": 1, "mac1": 2, "vni0": 3, "vni1": 4, "vtep": 5, "route": 6, "default": 7, "nh": 8, "rt6lo": 9, "rt6hi": 10, "default6": 11, "flood": 12}
+TBL = {"vlan": 0, "mac0": 1, "mac1": 2, "vni0": 3, "vni1": 4, "vtep": 5, "route": 6, "default": 7, "nh": 8, "rt6lo": 9, "rt6hi": 10, "default6": 11, "flood": 12, "acl": 13, "sess": 14}
 FLOOD_SLOTS = 4096
 L6 = [32, 36, 40, 44, 48, 52, 56, 60, 64, 80, 96, 112, 120, 124, 127, 128]      # IPv6 prefix lengths with a hash table (fwd.v L6)
 STATE = "/var/tmp/bitw_tables.json"
@@ -66,7 +66,7 @@ class Tables:
         self.b = b
         try: self.st = json.load(open(STATE))
         except Exception: self.st = {}
-        for k in ("vlan", "mac", "vni", "vtep", "route", "default", "nh", "route6", "default6", "flood"): self.st.setdefault(k, {})
+        for k in ("vlan", "mac", "vni", "vtep", "route", "default", "nh", "route6", "default6", "flood", "acl", "sess"): self.st.setdefault(k, {})
     def save(self): json.dump(self.st, open(STATE, "w"), indent=1)
     def write(self, table, index, data):
         b = self.b
@@ -76,7 +76,31 @@ class Tables:
     def clear(self):
         for tb, n in ((0, 4096), (1, 2048), (2, 2048), (3, 512), (4, 512), (5, 256), (6, 25 * 512), (7, 256), (8, 4096), (9, 1), (10, 16 * 512), (11, 256), (12, FLOOD_SLOTS)):
             for i in range(n): self.write(tb, i, 0)
-        self.st = {k: {} for k in ("vlan", "mac", "vni", "vtep", "route", "default", "nh", "route6", "default6", "flood")}; self.save()
+        self.st = {k: {} for k in ("vlan", "mac", "vni", "vtep", "route", "default", "nh", "route6", "default6", "flood", "acl", "sess")}; self.save()
+    # ---- mirroring: ACL (table 13, 16 rules) and sessions (table 14, 16 entries; layouts in fwd.v / edit.v) ----
+    @staticmethod
+    def _vm(pfx):
+        """'ip/len' (v4 or v6) -> (value, mask) as 128-bit numbers; None -> match anything"""
+        if not pfx: return 0, 0
+        n = ipaddress.ip_network(pfx, strict=False)
+        return int(n.network_address), int(n.netmask)
+    def acl(self, rule, side="any", ver=0, src=None, dst=None, proto=None, sport=None, dport=None, vni=None, sess=0, delete=False):
+        base = (int(rule) & 31) << 3
+        if delete:
+            self.write(TBL["acl"], base | 5, 0); self.st["acl"].pop(str(rule), None); self.save(); return
+        sv, sm = self._vm(src); dv, dm = self._vm(dst)
+        w4 = ((proto & 255) << 120 | 0xFF << 112 if proto is not None else 0) | ((sport & 0xFFFF) << 96 | 0xFFFF << 80 if sport is not None else 0) \
+           | ((dport & 0xFFFF) << 64 | 0xFFFF << 48 if dport is not None else 0) | ((vni & 0xFFFFFF) << 24 | 0xFFFFFF if vni is not None else 0)
+        fl = 1 | (2 if side in ("nic", "any") else 0) | (4 if side in ("fabric", "any") else 0) | ((int(ver) & 3) << 4) | ((int(sess) & 15) << 8)
+        for w, d in ((0, sv), (1, sm), (2, dv), (3, dm), (4, w4), (5, fl)): self.write(TBL["acl"], base | w, d)
+        self.st["acl"][str(rule)] = dict(side=side, ver=ver, src=src, dst=dst, proto=proto, sport=sport, dport=dport, vni=vni, sess=sess); self.save()
+    def session(self, idx, vtep_ip="0.0.0.0", vtep_mac="00:00:00:00:00:00", vni=0, rmac="00:00:00:00:00:00", gre_sip="0.0.0.0", gre_dip="0.0.0.0", delete=False):
+        base = (int(idx) & 15) << 1
+        if delete:
+            self.write(TBL["sess"], base, 0); self.write(TBL["sess"], base | 1, 0); self.st["sess"].pop(str(idx), None); self.save(); return
+        self.write(TBL["sess"], base, ip2int(gre_dip) << 96 | ip2int(gre_sip) << 64 | ip2int(vtep_ip) << 32 | (vni & 0xFFFFFF) << 8)
+        self.write(TBL["sess"], base | 1, mac2int(rmac) << 80 | mac2int(vtep_mac) << 32)
+        self.st["sess"][str(idx)] = dict(vtep_ip=vtep_ip, vtep_mac=vtep_mac, vni=vni, rmac=rmac, gre_sip=gre_sip, gre_dip=gre_dip); self.save()
     # ---- entries ----
     def vlan(self, vid, valid=1, l3=0, punt=0, vrf=0, l2vni=0, svi="0.0.0.0", flood=None):
         """flood = start slot of the VLAN's flood list (table 12); None = the list programmed with flood() for this VLAN, if any"""
@@ -230,7 +254,9 @@ class Tables:
         for v in cfg.get("nhs", []): self.nh(v["idx"], v["type"], v.get("vid", 0), v.get("dmac", "00:00:00:00:00:00"), v.get("vtep", 0), v.get("vni", 0))
         for v in cfg.get("routes", []): self.route(v["vrf"], v["prefix"], v["nh"])
         for v in cfg.get("macs", []): self.mac(v["bd"], v["mac"], v.get("remote"), v.get("vid", 0))
-        for k, bit in (("punt", 16), ("fwd", 17), ("resp", 18)):
+        for v in cfg.get("sessions", []): self.session(**v)
+        for v in cfg.get("acls", []): self.acl(**v)
+        for k, bit in (("punt", 16), ("fwd", 17), ("resp", 18), ("mirror", 19)):
             if k in cfg: c = b.rd(GLB["ctl"]); b.wr(GLB["ctl"], (c & ~(1 << bit)) | (int(cfg[k]) << bit))
         if "punt_limit" in cfg:
             for reg, v in plim_regs(int(cfg["punt_limit"])).items(): b.wr(GLB[reg], v)
@@ -241,7 +267,7 @@ def status(b, s):
     if s == "n":
         c = b.rd(GLB["ctl"]); m = (b.rd(GLB["gwmachi"]) << 32) | b.rd(GLB["gwmaclo"])
         print(f"gateway MAC {int2mac(m)}  VTEP IP {ipaddress.IPv4Address(b.rd(GLB['myip']))}  control VLAN {c & 0xFFF} pcp {(c >> 12) & 7}  "
-              f"punt/inject {'ON' if c >> 16 & 1 else 'off'}  forwarding {'ON' if c >> 17 & 1 else 'off (pass-through)'}  ARP/ND responder {'ON' if c >> 18 & 1 else 'off'}  "
+              f"punt/inject {'ON' if c >> 16 & 1 else 'off'}  forwarding {'ON' if c >> 17 & 1 else 'off (pass-through)'}  ARP/ND responder {'ON' if c >> 18 & 1 else 'off'}  mirroring {'ON' if c >> 19 & 1 else 'off'}  "
               f"punt limit n/q {plim_pps(b.rd(GLB['plimn']), 'n'):.0f}/{plim_pps(b.rd(GLB['plimq']), 'q'):.0f} frames/s")
     print(f"side {s} ({'NIC lanes 12.89' if s == 'n' else 'QSFP lanes 10.3125'} Gb/s)   lane 3210")
     for name, sh in (("lockedtoref", 0), ("lockedtodata", 4), ("blk_lock", 8), ("rx_ready", 12), ("cap_done", 20), ("tx_ready", 24)):
@@ -258,7 +284,7 @@ def status(b, s):
     print(f"  fifo (fed by this RX): in {rd('fin')}  drops {rd('fdrop')}  level {rd('flvl')} words  out {rd('fout')}   |   this TX: frames {rd('txf')}  pause frames {rd('txpz')}  groups {rd('txg')}")
     fd = rd('fdbg')
     print(f"  fwd: L2 {rd('fl2')}  routed {rd('fl3')}  decap->vlan {rd('fdcp')}  punted {rd('punt')}  injected {rd('inject')}  flooded {rd('flood')}  dropped {rd('fdrp')} (table misses {rd('fmiss')})  "
-          f"answered {rd('resp')}  rate-limited {rd('rlim')}  result underflows {fd >> 16}"
+          f"answered {rd('resp')}  rate-limited {rd('rlim')}  mirrored {rd('mir')} (mirror fifo in {rd('min')} drops {rd('mdrop')})  result underflows {fd >> 16}"
           + (f"  learn FIFO drops {(fd >> 8) & 255}  head {'valid' if b.rd(GLB['learnhi']) >> 31 else 'empty'}" if s == "n" else ""))
     print(f"  editor (this TX): frames {rd('ef')}  dropped {rd('edrop')}  encapsulated {rd('eenc')}  decapsulated {rd('edec')}" + (f"   hairpin fifo: in {b.rd(GLB['hin'])} drops {b.rd(GLB['hdrop'])} level {b.rd(GLB['hlvl'])} out {b.rd(GLB['hout'])}" if s == "n"
           else f"   BUM replicator: copies {rd('rcop')}  dropped: too long {rd('rdrop') >> 16} empty list {rd('rdrop') & 0xFFFF}"))
@@ -277,6 +303,11 @@ def main():
     ap.add_argument("--ctl", nargs="+", metavar="X", help="control VLAN: VID [PCP]")
     ap.add_argument("--punt", type=int, choices=(0, 1), help="punt/inject enable"); ap.add_argument("--fwd", type=int, choices=(0, 1), help="forwarding (tables) enable; 0 = transparent pass-through")
     ap.add_argument("--resp", type=int, choices=(0, 1), help="ARP/ND responder for the anycast gateway (SVI addresses / self routes)")
+    ap.add_argument("--mirror", type=int, choices=(0, 1), help="mirroring (ACL -> GRE over the mirror L3VNI) enable")
+    ap.add_argument("--mirror-rule", nargs="+", metavar="X", dest="mrule", help="IDX [side=nic|fabric|any ver=0|4|6 src=IP/LEN dst=IP/LEN proto=N sport=N dport=N vni=N sess=N]")
+    ap.add_argument("--mirror-rule-del", type=int, metavar="IDX", dest="mrule_del")
+    ap.add_argument("--mirror-session", nargs=7, metavar=("IDX", "VTEPIP", "VTEPMAC", "VNI", "RMAC", "GRESRC", "GREDST"), dest="msess")
+    ap.add_argument("--mirror-session-del", type=int, metavar="IDX", dest="msess_del")
     ap.add_argument("--punt-limit", type=int, dest="plim", metavar="PPS", help="punt rate limit per side, frames/s (0 = off)")
     ap.add_argument("--tables-clear", action="store_true", dest="tclear", help="zero all tables")
     ap.add_argument("--tables", action="store_true", help="print the programmed entries (state file)")
@@ -299,12 +330,13 @@ def main():
     if a.gwmac:
         m = int(a.gwmac.replace(":", ""), 16); b.wr(GLB["gwmaclo"], m & 0xFFFFFFFF); b.wr(GLB["gwmachi"], m >> 32); print(f"gateway MAC {a.gwmac}")
     if a.myip: b.wr(GLB["myip"], ip2int(a.myip)); print(f"VTEP IP {a.myip}")
-    if a.ctl or a.punt is not None or a.fwd is not None or a.resp is not None:
+    if a.ctl or a.punt is not None or a.fwd is not None or a.resp is not None or a.mirror is not None:
         c = b.rd(GLB["ctl"])
         if a.ctl: c = (c & ~0x7FFF) | (int(a.ctl[0], 0) & 0xFFF) | ((int(a.ctl[1], 0) & 7) << 12 if len(a.ctl) > 1 else 0)
         if a.punt is not None: c = (c & ~(1 << 16)) | (a.punt << 16)
         if a.fwd is not None: c = (c & ~(1 << 17)) | (a.fwd << 17)
         if a.resp is not None: c = (c & ~(1 << 18)) | (a.resp << 18)
+        if a.mirror is not None: c = (c & ~(1 << 19)) | (a.mirror << 19)
         b.wr(GLB["ctl"], c); print(f"control VLAN {c & 0xFFF} pcp {(c >> 12) & 7} punt {'on' if c >> 16 & 1 else 'off'} forwarding {'on' if c >> 17 & 1 else 'off'} responder {'on' if c >> 18 & 1 else 'off'}")
     if a.plim is not None:
         for reg, v in plim_regs(a.plim).items(): b.wr(GLB[reg], v)
@@ -341,6 +373,12 @@ def main():
     if a.route_del: tb.route(int(a.route_del[0], 0), a.route_del[1], delete=True); did_tables = True
     if a.default: tb.default(int(a.default[0], 0), int(a.default[1], 0)); did_tables = True
     if a.default6: tb.default6(int(a.default6[0], 0), int(a.default6[1], 0)); did_tables = True
+    if a.mrule:
+        kw = dict(kv.split("=", 1) for kv in a.mrule[1:]); iv = lambda k: int(kw[k], 0) if k in kw else None
+        tb.acl(int(a.mrule[0], 0), kw.get("side", "any"), {0: 0, 4: 1, 6: 2}[int(kw.get("ver", 0))], kw.get("src"), kw.get("dst"), iv("proto"), iv("sport"), iv("dport"), iv("vni"), iv("sess") or 0); did_tables = True
+    if a.mrule_del is not None: tb.acl(a.mrule_del, delete=True); did_tables = True
+    if a.msess: tb.session(int(a.msess[0], 0), a.msess[1], a.msess[2], int(a.msess[3], 0), a.msess[4], a.msess[5], a.msess[6]); did_tables = True
+    if a.msess_del is not None: tb.session(a.msess_del, delete=True); did_tables = True
     if a.activity: m, r = tb.activity(); print(f"active MACs: {m}\nactive /32 routes: {r}"); did_tables = True
     if a.learn: print(f"learned: {tb.learn()}"); did_tables = True
     if a.tables: print(json.dumps(tb.st, indent=1)); return

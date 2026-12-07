@@ -36,7 +36,7 @@ clean() {
   for n in wl wl2 gw fh; do ip netns list | grep -q "^$n" && { sudo ip netns pids $n | xargs -r sudo kill 2>/dev/null; sudo ip netns del $n 2>/dev/null; } || true; done
   for v in v100 v200 ctl; do sudo ip link del $v 2>/dev/null || true; done
   if ip netns list | grep -q "^$FAR"; then
-    for v in vx100 vx20001 fh0 brf100 brf20001 lo5 vrfF f100 f200; do ns $FAR ip link del $v 2>/dev/null || true; done
+    for v in gretap1 vx100 vx20001 fh0 brf100 brf20001 lo5 vrfF f100 f200; do ns $FAR ip link del $v 2>/dev/null || true; done
     ns $FAR ip addr flush dev $CX3 2>/dev/null || true
   else
     sudo ip netns add $FAR; sudo ip link set $CX3 netns $FAR
@@ -75,6 +75,11 @@ setup() {
   ns $FAR ip link add brf20001 type bridge; ns $FAR ip link set brf20001 master vrfF up
   ns $FAR ip link add vx20001 type vxlan id 20001 local 192.168.90.2 dstport 4789 nolearning; ns $FAR ip link set vx20001 master brf20001 up
   ns $FAR ip link add lo5 type dummy; ns $FAR ip link set lo5 master vrfF up; ns $FAR ip addr add 10.5.5.5/8 dev lo5; ns $FAR ip addr add 2001:db8:5::5/48 dev lo5
+  # mirror collector: GRE (transparent Ethernet bridging) terminated at 10.5.5.5 in vrfF, any sender; the mirrored frames count on it
+  ns $FAR ip link add gretap1 type gretap local 10.5.5.5 dev vrfF; ns $FAR ip link set gretap1 up
+  # mirror policy for evpnd: TCP from the workloads in VNI 10100 to port 5201 -> GRE to 10.5.5.5 through the L3VNI (vrf1)
+  echo '{"sessions": {"1": {"target": "10.5.5.5", "vrf": "vrf1", "gre_src": "192.168.90.1"}},' > /tmp/evpnd-mirror.json
+  echo ' "rules": [{"session": 1, "from": "nic", "vni": 10100, "ip": 4, "proto": 6, "dport": 5201}]}' >> /tmp/evpnd-mirror.json
   ns $FAR sysctl -qw net.ipv6.conf.all.forwarding=1 net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv4.tcp_l3mdev_accept=1 net.ipv4.udp_l3mdev_accept=1
   # ---- gw: the leaf's control plane behind the control VLAN
   sudo ip netns add gw
@@ -218,7 +223,7 @@ CFG
   sudo $B --side n --pause 1 >/dev/null     # PAUSE towards the host NIC when the 40G fabric side is oversubscribed (the NIC honours it: ethtool -a rx on)
   sudo rm -f /tmp/evpnd.log
   sudo systemd-run --unit evpnd --collect -p StandardOutput=append:/tmp/evpnd.log -p StandardError=append:/tmp/evpnd.log \
-    ip netns exec gw $HERE/evpnd.py -v --ctl-vid 4000 >/dev/null                 # explicit: on the control VF ctl is not a VLAN sub-device
+    ip netns exec gw $HERE/evpnd.py -v --ctl-vid 4000 --mirror /tmp/evpnd-mirror.json >/dev/null                 # explicit: on the control VF ctl is not a VLAN sub-device
   sleep 2; cat /tmp/evpnd.log
 }
 p() { local n=$1 dst=$2 what=$3; if ns $n ping -c 4 -i 0.2 -W 1 $dst >/dev/null 2>&1; then echo "OK    $what ($n -> $dst)"; else echo "FAIL  $what ($n -> $dst)"; fi; }
@@ -257,6 +262,10 @@ iperf() {
     set -- $t; (ns $3 iperf3 -s -1 >/dev/null 2>&1 &); sleep 1
     echo "--- TCP $4: $1 -> $2"; ns $1 iperf3 -c $2 -t 4 2>&1 | grep -E "receiver" || echo "iperf failed"
   done
+  echo "--- mirror"
+  local mc mr
+  mc=$(ns $FAR ip -s link show gretap1 | awk '/RX:/{getline; print $2}'); mr=$(sudo $B --side n | sed -n 's/.*mirrored \([0-9]*\).*/\1/p' | head -1)
+  if [ "${mc:-0}" -gt 0 ]; then echo "OK    mirror: $mc GRE frames at the collector behind far ($mr frames mirrored by the card)"; else echo "FAIL  mirror: nothing at the collector (card mirrored ${mr:-?})"; fi
 }
 bgp() {
   vty gw -c "show bgp l2vpn evpn summary" -c "show bgp vrf vrf1 ipv4 unicast summary" -c "show bgp vrf vrf1 ipv6 unicast summary" -c "show evpn vni" -c "show evpn mac vni all" -c "show evpn arp-cache vni all" -c "show ip route vrf vrf1" -c "show ipv6 route vrf vrf1"

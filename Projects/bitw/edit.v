@@ -10,6 +10,10 @@
 //   8 route into an L3VNI: same rewrite, no tag, then VXLAN encap (vni, rip, rmac)
 //   10 answer the ARP request / neighbour solicitation in the frame: ARP reply (sender rt_mac / requested IP) or neighbour
 //      advertisement (from the target, R+S+O, target link-layer option) to the requester; nothing of the input is kept
+//   11 mirror: VXLAN (session's VTEP, mirror L3VNI) + Ethernet (session's router MAC, from rt_mac) + IPv4 (session's GRE
+//      addresses, proto 47) + GRE 0x6558 in front of the frame (dcp: in front of the decapsulated inner frame). The session
+//      (descriptor vid[3:0]) comes from table 14: word 0 {GRE dst IP[127:96], GRE src IP[95:64], VTEP IP[63:32], VNI[31:8]},
+//      word 1 {router MAC[127:80], VTEP MAC[79:32]}; written in this clock domain (tw_*)
 // dcp: the input frame is VXLAN-encapsulated (inner Ethernet at 50, inner IP header at 64) - for actions 7 and 8.
 // Descriptor (valid with the sop word): {len, dcp, rmac, rip, dmac, vni, pcp, vid, act}.
 module frame_edit (
@@ -24,6 +28,10 @@ module frame_edit (
     input  wire [31:0]  my_ip,                      // local VTEP IP
     input  wire [11:0]  ctl_vid,
     input  wire [2:0]   ctl_pcp,
+    input  wire         tw_we,                      // mirror session table (table 14)
+    input  wire [3:0]   tw_sel,
+    input  wire [15:0]  tw_addr,
+    input  wire [127:0] tw_data,
     output reg          ov = 1'b0, osop = 1'b0, oeop = 1'b0, oerr = 1'b0,
     output reg  [5:0]   olb = 6'd0,
     output reg  [255:0] od = 256'd0,
@@ -97,7 +105,14 @@ module frame_edit (
     wire         is_v6  = (etype == 16'hDD86);
     wire [319:0] iph_in = H[8*l3_off +: 320];
     wire [7:0]   iplen = is_v6 ? 8'd40 : 8'd20;
-    wire [2:0]   need_words = (act <= 4'd5) ? 3'd1 : (act == 4'd6 || act == 4'd9) ? 3'd2 : (act == 4'd10) ? (is_v6 ? 3'd3 : 3'd2) : dcp ? (is_v6 ? 3'd4 : 3'd3) : 3'd2;
+    wire [2:0]   need_words = (act <= 4'd5 || act == 4'd11) ? 3'd1 : (act == 4'd6 || act == 4'd9) ? 3'd2 : (act == 4'd10) ? (is_v6 ? 3'd3 : 3'd2) : dcp ? (is_v6 ? 3'd4 : 3'd3) : 3'd2;
+    // mirror session table, read by the descriptor's session from the frame start on (q valid from H1)
+    wire [127:0] q_s0, q_s1;
+    sdp_ram #(128, 4) r_s0 (.clk(clk), .we(tw_we && tw_sel == 4'd14 && !tw_addr[0]), .waddr(tw_addr[4:1]), .wdata(tw_data), .raddr(vid[3:0]), .q(q_s0));
+    sdp_ram #(128, 4) r_s1 (.clk(clk), .we(tw_we && tw_sel == 4'd14 &&  tw_addr[0]), .waddr(tw_addr[4:1]), .wdata(tw_data), .raddr(vid[3:0]), .q(q_s1));
+    wire [31:0]  s_gdip = q_s0[127:96], s_gsip = q_s0[95:64], s_vtep_ip = q_s0[63:32]; wire [23:0] s_vni = q_s0[31:8];
+    wire [47:0]  s_rmac = q_s1[127:80], s_vtep_mac = q_s1[79:32];
+    wire [31:0]  rip_e = (act == 4'd11) ? s_vtep_ip : rip;             // outer destination used by the checksum at H2
     wire         head_words_in = in_done || (in_cnt >= {13'd0, need_words});
     // H1
     reg          h1 = 1'b0, h2 = 1'b0, h2b = 1'b0, h3 = 1'b0;
@@ -105,10 +120,11 @@ module frame_edit (
     reg  [127:0] ns_tgt_r = 0;                       // ICMPv6 target of a neighbour solicitation (IP header + 48)
     reg  [15:0]  inner_len_r = 0;
     reg  [95:0]  eth_r = 0, inner_macs_r = 0;
-    wire [15:0]  inner_len = (act == 4'd5) ? in_len - (tag0 ? 16'd4 : 16'd0) : in_len - {8'd0, l3_off} + 16'd14;
+    wire [15:0]  inner_len = (act == 4'd5) ? in_len - (tag0 ? 16'd4 : 16'd0) : (act == 4'd11) ? in_len - (dcp ? 16'd50 : 16'd0) + 16'd38 : in_len - {8'd0, l3_off} + 16'd14;
     // H2 (+ H2b for the neighbour advertisement checksum: partial sums, then their total, folded in H3)
     reg  [15:0]  ip_len_r = 0, udp_len_r = 0; reg [19:0] csum1_r = 0; reg [16:0] ck1_r = 0; reg [319:0] iph_out_r = 0;
     reg  [19:0]  s_tgt_r = 0, s_src_r = 0; reg [20:0] tot_r = 0;
+    reg  [19:0]  csumg1_r = 0; reg [15:0] totg_r = 0; reg [31:0] gsip_r = 0, gdip_r = 0; reg [47:0] rmac_g_r = 0;   // GRE carrier (act 11)
     function [19:0] sum8w; input [127:0] f; integer i; begin sum8w = 20'd0; for (i = 0; i < 8; i = i + 1) sum8w = sum8w + {f[16*i +: 8], f[16*i+8 +: 8]}; end endfunction
     wire [19:0]  s_mc = rt_mac[47:32] + rt_mac[31:16] + rt_mac[15:0] + 20'h16A5B;     // option MAC + constants: 0x0020 len, 0x003A next, 0x8800 type, 0xE000 flags, 0x0201 option
     // H3 wires
@@ -122,6 +138,13 @@ module frame_edit (
                         8'h00, 8'h08, my_mac[7:0], my_mac[15:8], my_mac[23:16], my_mac[31:24], my_mac[39:32], my_mac[47:40],
                         rmac[7:0], rmac[15:8], rmac[23:16], rmac[31:24], rmac[39:32], rmac[47:40]};
     wire [47:0]  rt_mac_w = {rt_mac[7:0], rt_mac[15:8], rt_mac[23:16], rt_mac[31:24], rt_mac[39:32], rt_mac[47:40]};
+    // mirror: inner Ethernet to the target's leaf, IPv4 carrier, GRE transparent Ethernet bridging
+    wire [16:0]  csumg2 = csumg1_r[15:0] + csumg1_r[19:16];
+    wire [15:0]  csumg  = ~(csumg2[15:0] + csumg2[16]);
+    wire [111:0] eth_g = {8'h00, 8'h08, rt_mac_w, rmac_g_r[7:0], rmac_g_r[15:8], rmac_g_r[23:16], rmac_g_r[31:24], rmac_g_r[39:32], rmac_g_r[47:40]};
+    wire [159:0] iph_g = {gdip_r[7:0], gdip_r[15:8], gdip_r[23:16], gdip_r[31:24], gsip_r[7:0], gsip_r[15:8], gsip_r[23:16], gsip_r[31:24],
+                          csumg[7:0], csumg[15:8], 8'h2F, 8'd64, 8'h00, 8'h40, 8'h00, 8'h00, totg_r[7:0], totg_r[15:8], 8'h00, 8'h45};
+    wire [31:0]  gre = {8'h58, 8'h65, 8'h00, 8'h00};
     wire [95:0]  rt_macs = {rt_mac_w, dmac[7:0], dmac[15:8], dmac[23:16], dmac[31:24], dmac[39:32], dmac[47:40]};
     // ARP reply / neighbour advertisement to the requester (its source MAC), from rt_mac
     wire [95:0]  rp_macs = {rt_mac_w, eth_r[95:48]};
@@ -150,6 +173,7 @@ module frame_edit (
                 n_k = l3_r + iplen_r;
             end
             4'd8: begin n_A = {192'd0, iph_fin, etype_r, rt_macs, vxh}; n_alen = 8'd64 + iplen_r; n_k = l3_r + iplen_r; end
+            4'd11: begin n_A = {320'd0, gre, iph_g, eth_g, vxh}; n_alen = 8'd88; n_k = dcp ? 8'd50 : 8'd0; end
             4'd10: begin
                 if (v6_r) begin
                     if (tag0_r) begin n_A = {304'd0, na_body, 8'hDD, 8'h86, tag, rp_macs}; n_alen = 8'd90; end
@@ -198,7 +222,12 @@ module frame_edit (
         if (h2 && !start) begin
             s_tgt_r <= sum8w(ns_tgt_r); s_src_r <= sum8w(iph_r[8*8 +: 128]);
             ip_len_r <= inner_len_r + 16'd36; udp_len_r <= inner_len_r + 16'd16;
-            csum1_r <= 20'h4500 + (inner_len_r + 16'd36) + 20'h4000 + 20'h4011 + my_ip[31:16] + my_ip[15:0] + rip[31:16] + rip[15:0];
+            csum1_r <= 20'h4500 + (inner_len_r + 16'd36) + 20'h4000 + 20'h4011 + my_ip[31:16] + my_ip[15:0] + rip_e[31:16] + rip_e[15:0];
+            if (act == 4'd11) begin                                    // outer from the session; GRE carrier header and its checksum
+                rip <= s_vtep_ip; rmac <= s_vtep_mac; vni <= s_vni; gsip_r <= s_gsip; gdip_r <= s_gdip; rmac_g_r <= s_rmac;
+                totg_r <= inner_len_r - 16'd14;
+                csumg1_r <= 20'h4500 + (inner_len_r - 16'd14) + 20'h4000 + 20'h402F + s_gsip[31:16] + s_gsip[15:0] + s_gdip[31:16] + s_gdip[15:0];
+            end
             ck1_r <= {iph_r[8*10 +: 8], iph_r[8*11 +: 8]} + 17'h0100;
             iph_out_r <= iph_r;
             if (v6_r) iph_out_r[8*7 +: 8] <= iph_r[8*7 +: 8] - 8'd1;
@@ -219,7 +248,7 @@ module frame_edit (
             if (base_adv) in_base <= w_lo[15:0];
             if (is_last) begin
                 active <= 1'b0; cf <= cf + 32'd1;
-                if (act == 4'd5 || act == 4'd8) ce <= ce + 32'd1;
+                if (act == 4'd5 || act == 4'd8 || act == 4'd11) ce <= ce + 32'd1;
                 if (act == 4'd6 || act == 4'd9) cx <= cx + 32'd1;
             end
         end

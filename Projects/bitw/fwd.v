@@ -28,9 +28,17 @@
 // word by word with clear-on-capture (act_addr, act_cap toggle -> act_q) and pops the learn FIFO (learn_q, learn_pop toggle).
 // Punt rate limit (both sides): a token bucket admits punts; plim = {burst[15:0], tokens added every 2^TB cycles[15:0]},
 // rate 0 = unlimited. A punt without a token is dropped (counted in n_rlim); the flood copy of a BUM frame still goes.
-module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16) (
+// Mirroring (mirror_en): NR rules of value/mask fields are matched at launch against {VNI (fabric side: the VXLAN VNI,
+// NIC side: the VLAN id), IP version, source IP, destination IP, protocol, source port, destination port} of the frame
+// (inner headers on the fabric side; IPv4 addresses sit in the low 32 bits of the 128-bit fields). The lowest matching rule
+// adds a copy of the frame towards the fabric transmitter (en_m, act 11 with the rule's mirror session) - the editor there
+// wraps it in VXLAN + Ethernet + IPv4 + GRE to the session's target. Table 13 (6 words per rule, index {rule, word}):
+//   0 src IP value  1 src IP mask  2 dst IP value  3 dst IP mask
+//   4 {proto value[127:120], proto mask[119:112], sport value[111:96], mask[95:80], dport value[79:64], mask[63:48], VNI value[47:24], VNI mask[23:0]}
+//   5 {[0] valid, [1] match frames from the NIC, [2] from the fabric, [5:4] IP version (0 any, 1 v4, 2 v6), [11:8] session}
+module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16, NR = 16) (
     input  wire         clk, clr,
-    input  wire         fwd_en, punt_en, resp_en,
+    input  wire         fwd_en, punt_en, resp_en, mirror_en,
     input  wire [31:0]  plim,
     input  wire [47:0]  gw_mac,
     input  wire [31:0]  my_ip,
@@ -49,14 +57,14 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16) (
     output reg          ov = 1'b0, osop = 1'b0, oeop = 1'b0, oerr = 1'b0,
     output reg  [5:0]   olb = 6'd0,
     output reg  [255:0] od = 256'd0,
-    output reg          en_x = 1'b0, en_h = 1'b0,
-    output reg  [198:0] desc_x = 199'd0, desc_h = 199'd0,   // {flood list idx[12:1], replicate[0]} ++ {len, dcp, rmac, rip, dmac, vni, pcp, vid, act}
+    output reg          en_x = 1'b0, en_h = 1'b0, en_m = 1'b0,
+    output reg  [198:0] desc_x = 199'd0, desc_h = 199'd0, desc_m = 199'd0,   // {flood list idx[12:1], replicate[0]} ++ {len, dcp, rmac, rip, dmac, vni, pcp, vid, act}
     // activity bitmaps and learn FIFO (NIC side; toggles come from the host clock domain)
     input  wire [7:0]   act_addr,                   // 32-bit word: 0..127 MAC slots {way, index}, 128..143 /32 route slots, 144..159 /128 route slots
     input  wire         act_cap, learn_pop,
     output reg  [31:0]  act_q = 32'd0,
     output wire [63:0]  learn_q,                    // {valid, 3'b0, vid[11:0], mac[47:0]}
-    output wire [31:0]  n_punt, n_inject, n_flood, n_l2, n_l3, n_drop, n_dcp, n_miss, n_resp, n_rlim, dbg
+    output wire [31:0]  n_punt, n_inject, n_flood, n_l2, n_l3, n_drop, n_dcp, n_miss, n_resp, n_rlim, n_mirror, dbg
 );
     `include "hash32.v"
     // the small per-stage pipelines stay flops: inferred into MLAB shift registers they absorb the register after a compare or
@@ -115,6 +123,47 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16) (
     wire [127:0] ns_tgt = be16(Fx, l3 + 8'd48);
     wire [31:0] dip_c = is_arp ? arp_tpa : dip, sip_c = is_arp ? arp_spa : sip;
     wire [127:0] dip6_c = is_ns ? ns_tgt : dip6;
+    // ---------------- mirror ACL: key at launch, field compares at P1, rule select at P2, {hit, session} to the decision ----------------
+    wire [7:0]   a_l3   = SIDE_N[0] ? l3 : 8'd64;
+    wire         a_ip4  = SIDE_N[0] ? is_ip4 : i_is_ip4, a_ip6 = SIDE_N[0] ? is_ip6 : i_is_ip6;
+    wire [7:0]   a_l4   = a_l3 + (a_ip6 ? 8'd40 : 8'd20);
+    wire [7:0]   a_pr   = a_ip6 ? Fx[8*(a_l3+6) +: 8] : Fx[8*(a_l3+9) +: 8];
+    wire [15:0]  a_sp   = {Fx[8*a_l4 +: 8], Fx[8*(a_l4+1) +: 8]}, a_dp = {Fx[8*(a_l4+2) +: 8], Fx[8*(a_l4+3) +: 8]};
+    wire [31:0]  i_sip  = {Fx[8*76 +: 8], Fx[8*77 +: 8], Fx[8*78 +: 8], Fx[8*79 +: 8]};
+    wire [127:0] i_sip6 = be16(Fx, 8'd72);
+    wire [127:0] a_sip  = a_ip6 ? (SIDE_N[0] ? sip6 : i_sip6) : a_ip4 ? {96'd0, SIDE_N[0] ? sip : i_sip} : 128'd0;
+    wire [127:0] a_dip  = a_ip6 ? (SIDE_N[0] ? dip6 : i_dip6) : a_ip4 ? {96'd0, SIDE_N[0] ? dip : i_dip} : 128'd0;
+    wire [23:0]  a_vni  = SIDE_N[0] ? {12'd0, vid0} : vni;
+    wire [1:0]   a_ver  = a_ip4 ? 2'd1 : a_ip6 ? 2'd2 : 2'd0;
+    `NOSR reg [127:0] ak_sip = 0, ak_dip = 0; `NOSR reg [23:0] ak_vni = 0; `NOSR reg [7:0] ak_pr = 0; `NOSR reg [15:0] ak_sp = 0, ak_dp = 0; `NOSR reg [1:0] ak_ver = 0;
+    always @(posedge clk) begin ak_sip <= a_sip; ak_dip <= a_dip; ak_vni <= a_vni; ak_pr <= a_pr; ak_sp <= a_sp; ak_dp <= a_dp; ak_ver <= a_ver; end   // P0 -> P1
+    reg  [127:0] r_sv [0:NR-1], r_sm [0:NR-1], r_dv [0:NR-1], r_dm [0:NR-1];
+    reg  [7:0]   r_pv [0:NR-1], r_pm [0:NR-1];
+    reg  [15:0]  r_spv [0:NR-1], r_spm [0:NR-1], r_dpv [0:NR-1], r_dpm [0:NR-1];
+    reg  [23:0]  r_vv [0:NR-1], r_vm [0:NR-1];
+    reg  [11:0]  r_fl [0:NR-1];                                   // {sess[11:8], 2'b0, ver[5:4], 1'b0, from fabric[2], from NIC[1], valid[0]}
+    reg  [6:0]   r_m [0:NR-1];                                    // P1: per-field matches {hdr, vni, dp, sp, pr, dip, sip}
+    integer r;
+    initial for (r = 0; r < NR; r = r + 1) begin r_sv[r] = 0; r_sm[r] = 0; r_dv[r] = 0; r_dm[r] = 0; r_pv[r] = 0; r_pm[r] = 0; r_spv[r] = 0; r_spm[r] = 0; r_dpv[r] = 0; r_dpm[r] = 0; r_vv[r] = 0; r_vm[r] = 0; r_fl[r] = 0; r_m[r] = 0; end
+    wire we_acl = tw_we && tw_sel == 4'd13;
+    always @(posedge clk) begin
+        if (we_acl) case (tw_addr[2:0])
+            3'd0: r_sv[tw_addr[7:3]] <= tw_data;  3'd1: r_sm[tw_addr[7:3]] <= tw_data;  3'd2: r_dv[tw_addr[7:3]] <= tw_data;  3'd3: r_dm[tw_addr[7:3]] <= tw_data;
+            3'd4: begin r_pv[tw_addr[7:3]] <= tw_data[127:120]; r_pm[tw_addr[7:3]] <= tw_data[119:112]; r_spv[tw_addr[7:3]] <= tw_data[111:96]; r_spm[tw_addr[7:3]] <= tw_data[95:80];
+                        r_dpv[tw_addr[7:3]] <= tw_data[79:64]; r_dpm[tw_addr[7:3]] <= tw_data[63:48]; r_vv[tw_addr[7:3]] <= tw_data[47:24]; r_vm[tw_addr[7:3]] <= tw_data[23:0]; end
+            3'd5: r_fl[tw_addr[7:3]] <= tw_data[11:0];
+            default: ;
+        endcase
+        for (r = 0; r < NR; r = r + 1)
+            r_m[r] <= {r_fl[r][0] && r_fl[r][SIDE_N[0] ? 1 : 2] && (r_fl[r][5:4] == 2'd0 || r_fl[r][5:4] == ak_ver),
+                       ((ak_vni ^ r_vv[r]) & r_vm[r]) == 24'd0, ((ak_dp ^ r_dpv[r]) & r_dpm[r]) == 16'd0, ((ak_sp ^ r_spv[r]) & r_spm[r]) == 16'd0,
+                       ((ak_pr ^ r_pv[r]) & r_pm[r]) == 8'd0, ((ak_dip ^ r_dv[r]) & r_dm[r]) == 128'd0, ((ak_sip ^ r_sv[r]) & r_sm[r]) == 128'd0};
+    end
+    reg        acl_hit2 = 0; reg [3:0] acl_sess2 = 0;              // P2
+    always @(posedge clk) begin
+        acl_hit2 <= 1'b0; acl_sess2 <= 4'd0;
+        for (r = NR - 1; r >= 0; r = r - 1) if (&r_m[r]) begin acl_hit2 <= 1'b1; acl_sess2 <= r_fl[r][11:8]; end   // lowest rule wins
+    end
     // context carried to the decision stage
     localparam CW = 1+1+12+3+1+1+8+32+1+1+1+24+48+1+1+8+32 + 2 + 48+48+32 + 1+128+128+1+128;
     wire [CW-1:0] ctx_in = {bcast, tag0, vid0, pcp0, is_ip4, is_arp, ttl_x, dip_c, inner_tag, is_ctl, is_vx, vni, i_dmac, i_bcast, i_is_ip4, i_ttl_x, i_dip, is_ns, is_arpreq,
@@ -143,6 +192,9 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16) (
         for (k = 1; k <= NP; k = k + 1) pv[k] <= pv[k-1];
         for (k = 2; k <= NP; k = k + 1) pc[k] <= pc[k-1];
     end
+    `NOSR reg [4:0] acl_p [3:NP];                                   // {hit, sess} from P2 to the decision
+    initial for (k = 3; k <= NP; k = k + 1) acl_p[k] = 5'd0;
+    always @(posedge clk) begin acl_p[3] <= {acl_hit2, acl_sess2}; for (k = 4; k <= NP; k = k + 1) acl_p[k] <= acl_p[k-1]; end
     // context field accessors
     `define C_BCAST(c)  c[CW-1]
     `define C_TAG0(c)   c[CW-2]
@@ -486,10 +538,11 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16) (
         else if (pv[NP] && (punt_h || punt_x) && tok != 16'd0) tok <= tok - 16'd1;
     end
     // ---------------- result FIFO (written at P18, read by the delayed stream) ----------------
-    (* ramstyle = "logic" *) reg [358:0] rf [0:15];      // {en_x, en_h, fx[12:0], dx[171:0], dh[171:0]}
+    (* ramstyle = "logic" *) reg [363:0] rf [0:15];      // {en_m, sess[3:0], en_x, en_h, fx[12:0], dx[171:0], dh[171:0]}
     reg  [3:0]   rf_w = 0, rf_r = 0;
     initial for (k = 0; k < 16; k = k + 1) rf[k] = 0;
-    wire [358:0] rf_head = rf[rf_r];
+    wire [363:0] rf_head = rf[rf_r];
+    wire         mir = fwd_en && mirror_en && acl_p[NP][4];
     // ---------------- delay line ----------------
     reg          dv [0:DLY-1]; reg dsop [0:DLY-1]; reg deop [0:DLY-1]; reg derr [0:DLY-1]; reg [5:0] dlb [0:DLY-1]; reg [255:0] dd [0:DLY-1];
     initial for (k = 0; k < DLY; k = k + 1) begin dv[k] = 0; dsop[k] = 0; deop[k] = 0; derr[k] = 0; dlb[k] = 0; dd[k] = 0; end
@@ -503,16 +556,18 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16) (
     always @(posedge clk) if (ov_i) wcnt <= osop_i ? 9'd1 : wcnt + 9'd1;
     wire        pop = ov_i && oeop_i;
     reg  [15:0] rf_under = 16'd0;
-    reg  [31:0] c_punt = 0, c_inject = 0, c_flood = 0, c_l2 = 0, c_l3 = 0, c_drop = 0, c_dcp = 0, c_miss = 0, c_resp = 0, c_rlim = 0;
+    reg  [31:0] c_punt = 0, c_inject = 0, c_flood = 0, c_l2 = 0, c_l3 = 0, c_drop = 0, c_dcp = 0, c_miss = 0, c_resp = 0, c_rlim = 0, c_mir = 0;
     reg  [2:0]  sync_clr = 0;
     // the decision is registered once more before the result FIFO write (the FIFO's write data comes from flops, not the decision mux)
-    reg          rr_v = 0, rr_en_x = 0, rr_en_h = 0, rr_miss = 0, rr_resp = 0, rr_lim = 0;
-    reg  [12:0]  rr_fx = 0; reg [171:0] rr_dx = 0, rr_dh = 0; reg [2:0] rr_cnt = 0;
+    reg          rr_v = 0, rr_en_x = 0, rr_en_h = 0, rr_miss = 0, rr_resp = 0, rr_lim = 0, rr_m = 0;
+    reg  [12:0]  rr_fx = 0; reg [171:0] rr_dx = 0, rr_dh = 0; reg [2:0] rr_cnt = 0; reg [3:0] rr_sess = 0;
     always @(posedge clk) begin
         rr_v <= pv[NP]; rr_en_x <= w_en_x; rr_en_h <= w_en_h; rr_fx <= r_fx; rr_dx <= r_dx; rr_dh <= r_dh; rr_cnt <= r_cnt; rr_miss <= r_miss; rr_resp <= r_resp; rr_lim <= lim_hit;
+        rr_m <= mir; rr_sess <= acl_p[NP][3:0];
         sync_clr <= {sync_clr[1:0], clr};
         if (rr_v) begin
-            rf[rf_w] <= {rr_en_x, rr_en_h, rr_fx, rr_dx, rr_dh}; rf_w <= rf_w + 4'd1;
+            rf[rf_w] <= {rr_m, rr_sess, rr_en_x, rr_en_h, rr_fx, rr_dx, rr_dh}; rf_w <= rf_w + 4'd1;
+            if (rr_m) c_mir <= c_mir + 1;
             case (rr_cnt) 3'd1: if (!rr_lim) c_punt <= c_punt + 1; 3'd2: c_inject <= c_inject + 1; 3'd3: c_flood <= c_flood + 1; 3'd4: c_l2 <= c_l2 + 1;
                           3'd5: c_l3 <= c_l3 + 1; 3'd6: c_drop <= c_drop + 1; 3'd7: c_dcp <= c_dcp + 1; default: ; endcase
             if (rr_miss) c_miss <= c_miss + 1;
@@ -521,7 +576,7 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16) (
         end
         if (pop) rf_r <= rf_r + 4'd1;
         if (ov_i && osop_i && rf_w == rf_r) rf_under <= rf_under + 16'd1;
-        if (sync_clr[1] ^ sync_clr[2]) begin c_punt <= 0; c_inject <= 0; c_flood <= 0; c_l2 <= 0; c_l3 <= 0; c_drop <= 0; c_dcp <= 0; c_miss <= 0; c_resp <= 0; c_rlim <= 0; end
+        if (sync_clr[1] ^ sync_clr[2]) begin c_punt <= 0; c_inject <= 0; c_flood <= 0; c_l2 <= 0; c_l3 <= 0; c_drop <= 0; c_dcp <= 0; c_miss <= 0; c_resp <= 0; c_rlim <= 0; c_mir <= 0; end
     end
     // ---------------- activity bitmaps and learn FIFO (NIC side) ----------------
     reg  [4095:0] act_mac = 0;
@@ -560,10 +615,11 @@ module fwd #(parameter SIDE_N = 1, DLY = 30, TB = 16) (
     assign learn_q = {lw != lr, 3'd0, lq[lr[3:0]]};
     always @(posedge clk) begin                     // output stage (one cycle after the delay line; DLY counts up to here minus one)
         ov <= ov_i; osop <= osop_i; oeop <= oeop_i; oerr <= derr[DLY-1]; olb <= dlb[DLY-1]; od <= dd[DLY-1];
-        en_x <= rf_head[358]; en_h <= rf_head[357];
+        en_x <= rf_head[358]; en_h <= rf_head[357]; en_m <= rf_head[363];
         desc_x <= {rf_head[356:344], len, rf_head[343:172]}; desc_h <= {13'd0, len, rf_head[171:0]};
+        desc_m <= {13'd0, len, D(4'd11, {8'd0, rf_head[362:359]}, 3'd0, 24'd0, 48'd0, 32'd0, 48'd0, !SIDE_N[0])};   // mirror copy: session in vid, dcp on the fabric side
     end
     assign dbg = {rf_under, c_ldrop, rf_w, rf_r};
     assign n_punt = c_punt; assign n_inject = c_inject; assign n_flood = c_flood; assign n_l2 = c_l2; assign n_l3 = c_l3; assign n_drop = c_drop; assign n_dcp = c_dcp; assign n_miss = c_miss;
-    assign n_resp = c_resp; assign n_rlim = c_rlim;
+    assign n_resp = c_resp; assign n_rlim = c_rlim; assign n_mirror = c_mir;
 endmodule

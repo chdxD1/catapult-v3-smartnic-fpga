@@ -1,0 +1,544 @@
+// ESP (RFC 4106, AES-256-GCM) encryption engine on the fabric transmit side. The frame arrives with the ESP header and IV
+// already inserted by the editor; a command on the sop word says where the plaintext starts (p), the frame length, the SA,
+// its SPI and salt, the sequence number (= IV) and the next-header byte. The engine appends the ESP trailer, encrypts
+// [p, end) with AES-CTR, computes the GCM tag over SPI||seq and the ciphertext and appends it. Frames without the command
+// pass through unchanged (same latency, order kept). Internally the stream is shifted so that 16-byte blocks sit on the two
+// 128-bit lanes of a word; two AES-256 pipelines make the keystream (counters are issued when the word enters, the word
+// waits in a delay line for the keystream), GHASH runs 4 blocks per 2 cycles with the key powers H^1..H^4 of the SA, the
+// ciphertext waits again for the tag (and stalls if it is late), then the stream is shifted back. One pipeline enable
+// moves everything but GHASH, which works from a block FIFO. Per SA: 15 round keys (rk_*) and H^1..H^4 (sa_*).
+module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
+    input  wire           clk,
+    input  wire           rk_we,
+    input  wire [SAW-1:0] rk_sa,
+    input  wire [3:0]     rk_st,
+    input  wire [127:0]   rk_d,
+    input  wire           sa_we,                    // H powers: sa_ws 1..4 = H^1..H^4 (GCM bit order)
+    input  wire [SAW-1:0] sa_wa,
+    input  wire [2:0]     sa_ws,
+    input  wire [127:0]   sa_wd,
+    input  wire           iv, isop, ieop, ierr,
+    input  wire [5:0]     ilb,
+    input  wire [255:0]   id,
+    output wire           irdy,
+    input  wire           ic_esp,                   // command, valid with the sop word
+    input  wire [SAW-1:0] ic_sa,
+    input  wire [13:0]    ic_p, ic_len,
+    input  wire [7:0]     ic_nh,
+    input  wire [63:0]    ic_seq,
+    input  wire [31:0]    ic_spi, ic_salt,
+    output wire           ov, osop, oeop, oerr,
+    output wire [5:0]     olb,
+    output wire [255:0]   od,
+    input  wire           ordy,
+    output wire [31:0]    n_frames, n_esp, dbg
+);
+    function [127:0] bswap; input [127:0] x; integer i; begin for (i = 0; i < 16; i = i + 1) bswap[8*i +: 8] = x[8*(15-i) +: 8]; end endfunction
+    integer fk;
+    // ---------------- SA table: H^1..H^4, read for the frame GHASH works on ----------------
+    wire [127:0] q_h1, q_h2, q_h3, q_h4;
+    reg  [SAW-1:0] gh_sa = 0;
+    sdp_ram #(128, SAW) r_h1 (.clk(clk), .we(sa_we && sa_ws == 3'd1), .waddr(sa_wa), .wdata(sa_wd), .raddr(gh_sa), .q(q_h1));
+    sdp_ram #(128, SAW) r_h2 (.clk(clk), .we(sa_we && sa_ws == 3'd2), .waddr(sa_wa), .wdata(sa_wd), .raddr(gh_sa), .q(q_h2));
+    sdp_ram #(128, SAW) r_h3 (.clk(clk), .we(sa_we && sa_ws == 3'd3), .waddr(sa_wa), .wdata(sa_wd), .raddr(gh_sa), .q(q_h3));
+    sdp_ram #(128, SAW) r_h4 (.clk(clk), .we(sa_we && sa_ws == 3'd4), .waddr(sa_wa), .wdata(sa_wd), .raddr(gh_sa), .q(q_h4));
+    // ---------------- flow control ----------------
+    wire         afull, gfull, tag_wait, c_flush;
+    wire         en  = !afull && !gfull && !tag_wait;              // the word pipeline (A..H, AES) moves
+    wire         adv = en && !c_flush;                             // the input side moves (C may be inserting words)
+    assign irdy = adv;
+    // ---------------- A: input register ----------------
+    reg          a_v = 0, a_sop = 0, a_eop = 0, a_err = 0, a_esp = 0; reg [5:0] a_lb = 0; reg [255:0] a_d = 0;
+    reg [SAW-1:0] a_sa = 0; reg [13:0] a_p = 0, a_len = 0; reg [7:0] a_nh = 0; reg [63:0] a_seq = 0; reg [31:0] a_spi = 0, a_salt = 0;
+    reg  [255:0] dm; integer bi;
+    always @* begin dm = id; for (bi = 0; bi < 32; bi = bi + 1) if (ieop && bi >= ilb) dm[8*bi +: 8] = 8'd0; end
+    always @(posedge clk) if (adv) begin
+        a_v <= iv; a_sop <= isop; a_eop <= ieop; a_err <= ierr; a_lb <= ilb; a_d <= dm;
+        if (iv && isop) begin a_esp <= ic_esp; a_sa <= ic_sa; a_p <= ic_p; a_len <= ic_len; a_nh <= ic_nh; a_seq <= ic_seq; a_spi <= ic_spi; a_salt <= ic_salt; end
+    end
+    // ---------------- B: frame constants (registered at the sop, used by C from the sop word on) ----------------
+    reg          b_v = 0, b_sop = 0, b_eop = 0, b_err = 0; reg [255:0] b_d = 0;
+    reg          f_esp = 0; reg [SAW-1:0] f_sa = 0; reg [3:0] f_s = 0; reg [13:0] f_p1 = 0, f_lpay = 0, f_lp = 0, f_icv = 0, f_outlen = 0;
+    reg  [9:0]   f_p16 = 0, f_nb = 0, f_nsw = 0, f_now = 0; reg [1:0] f_pad = 0; reg [7:0] f_nh = 0; reg [63:0] f_seq = 0; reg [31:0] f_salt = 0, f_spi = 0;
+    wire [3:0]   s_c    = a_esp ? (4'd0 - a_p[3:0]) : 4'd0;        // (16 - p mod 16) mod 16
+    wire [13:0]  p1_c   = a_p + {10'd0, s_c};
+    wire [13:0]  lpay_c = a_len - a_p;
+    wire [1:0]   pad_c  = 2'd0 - (lpay_c[1:0] + 2'd2);             // (-(lpay + 2)) mod 4
+    wire [13:0]  lp_c   = lpay_c + {12'd0, pad_c} + 14'd2;
+    wire [13:0]  icv_c  = p1_c + lp_c;
+    wire [13:0]  outlen_c = a_esp ? a_p + lp_c + 14'd16 : a_len;
+    wire [14:0]  shlen_c  = {1'b0, outlen_c} + {11'd0, s_c};
+    always @(posedge clk) if (adv) begin
+        b_v <= a_v; b_sop <= a_sop; b_eop <= a_eop; b_err <= a_err; b_d <= a_d;
+        if (a_v && a_sop) begin
+            f_esp <= a_esp; f_sa <= a_sa; f_s <= s_c; f_p1 <= p1_c; f_p16 <= p1_c[13:4]; f_lpay <= lpay_c; f_pad <= pad_c; f_lp <= lp_c;
+            f_nb <= (lp_c + 14'd15) >> 4; f_icv <= icv_c; f_outlen <= outlen_c; f_nsw <= (shlen_c + 15'd31) >> 5; f_now <= (outlen_c + 14'd31) >> 5;
+            f_nh <= a_nh; f_seq <= a_seq; f_salt <= a_salt; f_spi <= a_spi;
+        end
+    end
+    // ---------------- C: shift by s, trailer, lane control, keystream issue ----------------
+    reg  [255:0] c_prev = 0;                                       // previous input word of the frame
+    reg  [9:0]   c_w = 0;                                          // shifted word index
+    reg          c_fl = 0;                                         // generating words beyond the input (eop seen)
+    wire         c_take = adv && b_v;
+    wire         c_go   = c_take || (en && c_fl);
+    wire [9:0]   w      = c_w;
+    wire [255:0] cur    = c_fl ? 256'd0 : b_d;
+    wire [511:0] win    = {cur, c_prev};
+    wire [255:0] sh     = win >> (8 * (6'd32 - {2'd0, f_s}));
+    reg  [255:0] c_word; integer t; reg [13:0] x, tidx;
+    always @* begin
+        c_word = sh;
+        for (t = 0; t < 32; t = t + 1) begin
+            x = {w, 5'd0} + t; tidx = x - (f_p1 + f_lpay);
+            if (f_esp && x >= f_p1 + f_lpay && x < f_icv) c_word[8*t +: 8] = (tidx < {12'd0, f_pad}) ? tidx[7:0] + 8'd1 : (tidx == {12'd0, f_pad}) ? {6'd0, f_pad} : f_nh;
+            else if (f_esp && x >= f_icv) c_word[8*t +: 8] = 8'd0;
+        end
+    end
+    wire signed [11:0] j0 = $signed({1'b0, w, 1'b0}) - $signed({2'b0, f_p16});
+    wire signed [11:0] j1 = j0 + 12'sd1;
+    wire signed [11:0] nbs = $signed({2'b0, f_nb});
+    wire         rng0 = f_esp && j0 >= 0 && j0 < nbs;
+    wire         rng1 = f_esp && j1 >= 0 && j1 < nbs;
+    wire [13:0]  rem0 = f_lp - {j0[9:0], 4'd0}, rem1 = f_lp - {j1[9:0], 4'd0};
+    wire [4:0]   nby0 = (rem0 >= 14'd16) ? 5'd16 : rem0[4:0], nby1 = (rem1 >= 14'd16) ? 5'd16 : rem1[4:0];
+    wire         last_sw = (w == f_nsw - 10'd1);
+    wire         aad  = (rng0 && j0 == 0) || (rng1 && j1 == 0);
+    wire         lenb = (rng0 && j0 == nbs - 12'sd1) || (rng1 && j1 == nbs - 12'sd1);
+    wire         icv0 = f_esp && (w == f_icv[13:5]);
+    wire         icv1 = f_esp && (w == f_icv[13:5] + 10'd1) && (f_icv[4:0] > 5'd16);
+    wire         o_valid = (w < f_now), o_last = (w == f_now - 10'd1);
+    wire [5:0]   o_lb = o_last ? (f_outlen[4:0] == 5'd0 ? 6'd32 : {1'b0, f_outlen[4:0]}) : 6'd32;
+    localparam CTW = 1+1+1+1+5+5+1+1+1+1+1+5+1+1+6+4+1+1+64+14+SAW+1;
+    wire [CTW-1:0] c_ctl = {c_go, (w == 10'd0), rng1, rng0, nby1, nby0, aad, lenb, (w == 10'd0) && f_esp, icv0, icv1, f_icv[4:0], o_valid, o_last, o_lb, f_s, f_esp, b_err && c_take, f_spi, f_seq[31:0], f_lp, f_sa, last_sw};
+    always @(posedge clk) if (c_go) begin
+        c_prev <= cur;
+        if (last_sw) begin c_w <= 10'd0; c_fl <= 1'b0; end
+        else begin c_w <= c_w + 10'd1; if (c_take && b_eop) c_fl <= 1'b1; end
+    end
+    assign c_flush = c_fl;
+    wire [127:0] ctr0 = bswap({f_salt, f_seq, (w == 10'd0) ? 32'd1 : 32'd2 + {20'd0, j0}});
+    wire [127:0] ctr1 = bswap({f_salt, f_seq, 32'd2 + {20'd0, j1}});
+    wire         ks0_v, ks1_v; wire [127:0] ks0, ks1;
+    aes256_pipe #(SAW) aes0 (.clk(clk), .en(en), .rk_we(rk_we), .rk_sa(rk_sa), .rk_st(rk_st), .rk_d(rk_d), .iv(c_go && f_esp && (w == 10'd0 || rng0)), .isa(f_sa), .ib(ctr0), .ov(ks0_v), .ob(ks0));
+    aes256_pipe #(SAW) aes1 (.clk(clk), .en(en), .rk_we(rk_we), .rk_sa(rk_sa), .rk_st(rk_st), .rk_d(rk_d), .iv(c_go && f_esp && rng1), .isa(f_sa), .ib(ctr1), .ov(ks1_v), .ob(ks1));
+    // ---------------- D1: the word waits for its keystream ----------------
+    wire [255:0] e_in; wire [CTW-1:0] e_ctl;
+    dlye #(256 + CTW, D1) d1 (.clk(clk), .en(en), .d({c_word, c_ctl}), .q({e_in, e_ctl}));
+    // ---------------- E: encrypt, GHASH blocks, EJ0 ----------------
+    wire e_v = e_ctl[CTW-1] && en, e_sop = e_ctl[CTW-2], e_rng1 = e_ctl[CTW-3], e_rng0 = e_ctl[CTW-4];
+    wire [4:0] e_nby1 = e_ctl[CTW-5 -: 5], e_nby0 = e_ctl[CTW-10 -: 5];
+    wire e_aad = e_ctl[CTW-15], e_lenb = e_ctl[CTW-16], e_j0 = e_ctl[CTW-17];
+    wire [63:0] e_spiseq = e_ctl[CTW-39 -: 64];
+    wire [13:0] e_lp = e_ctl[SAW+1 +: 14];
+    wire [SAW-1:0] e_sa = e_ctl[1 +: SAW];
+    reg  [255:0] e_word; integer q;
+    always @* begin
+        e_word = e_in;
+        for (q = 0; q < 16; q = q + 1) begin
+            if (e_rng0 && q < e_nby0) e_word[8*q +: 8] = e_in[8*q +: 8] ^ ks0[8*q +: 8];
+            if (e_rng1 && q < e_nby1) e_word[128 + 8*q +: 8] = e_in[128 + 8*q +: 8] ^ ks1[8*q +: 8];
+        end
+    end
+    wire [127:0] blk_aad = {e_spiseq, 64'd0};
+    wire [127:0] blk_len = {64'd64, 47'd0, e_lp, 3'd0};
+    wire [127:0] blk0 = bswap(e_word[127:0]), blk1 = bswap(e_word[255:128]);
+    wire [2:0]   nblk = {2'd0, e_v && e_aad} + {2'd0, e_v && e_rng0} + {2'd0, e_v && e_rng1} + {2'd0, e_v && e_lenb};
+    reg  [127:0] wb [0:3]; reg [3:0] wl; integer bk;
+    always @* begin
+        bk = 0; wb[0] = 0; wb[1] = 0; wb[2] = 0; wb[3] = 0; wl = 4'd0;
+        if (e_v && e_aad)  begin wb[bk] = blk_aad; bk = bk + 1; end
+        if (e_v && e_rng0) begin wb[bk] = blk0; bk = bk + 1; end
+        if (e_v && e_rng1) begin wb[bk] = blk1; bk = bk + 1; end
+        if (e_v && e_lenb) begin wb[bk] = blk_len; wl[bk] = 1'b1; bk = bk + 1; end
+    end
+    reg  [127:0] fi_ej0 [0:7]; reg [SAW-1:0] fi_sa [0:7]; reg [3:0] fi_w = 0, fi_r = 0;   // frame info for GHASH: {sa, E(J0)}
+    initial for (fk = 0; fk < 8; fk = fk + 1) begin fi_ej0[fk] = 0; fi_sa[fk] = 0; end
+    // ---------------- GHASH block FIFO: 128 entries, up to 4 writes and 4 reads per cycle ----------------
+    reg  [127:0] gb [0:127]; reg gl [0:127]; reg [7:0] gw = 0, gr = 0;
+    initial for (fk = 0; fk < 128; fk = fk + 1) begin gb[fk] = 0; gl[fk] = 0; end
+    wire [7:0]   gcnt = gw - gr;
+    assign gfull = (gcnt > 8'd100);
+    // ---------------- F: GHASH, groups of up to 4 blocks every other cycle (next group issued in the result cycle) ----------------
+    reg          g_busy = 0, g_phase = 0, g_last = 0; reg [1:0] g_hload = 0; reg [127:0] Y = 0; reg [127:0] hv [1:4];
+    initial begin hv[1] = 0; hv[2] = 0; hv[3] = 0; hv[4] = 0; end
+    wire [6:0] ga0 = gr[6:0], ga1 = gr[6:0] + 7'd1, ga2 = gr[6:0] + 7'd2, ga3 = gr[6:0] + 7'd3;
+    wire h_last0 = gl[ga0], h_last1 = gl[ga1], h_last2 = gl[ga2], h_last3 = gl[ga3];
+    wire [2:0] m_sel = (gcnt >= 1 && h_last0) ? 3'd1 : (gcnt >= 2 && h_last1) ? 3'd2 : (gcnt >= 3 && h_last2) ? 3'd3 : (gcnt >= 4) ? 3'd4 : 3'd0;
+    wire       mv0, mv1, mv2, mv3; wire [127:0] mp0, mp1, mp2, mp3;
+    wire [127:0] Ynew = mp0 ^ (mv1 ? mp1 : 128'd0) ^ (mv2 ? mp2 : 128'd0) ^ (mv3 ? mp3 : 128'd0);
+    wire       issue = g_busy && (g_hload == 2'd0) && (m_sel != 3'd0) && (!g_phase || (mv0 && !g_last));
+    wire [127:0] x0 = (mv0 ? Ynew : Y) ^ gb[ga0], x1 = gb[ga1], x2 = gb[ga2], x3 = gb[ga3];
+    wire [127:0] hp0 = hv[m_sel], hp1 = (m_sel >= 2) ? hv[m_sel - 1] : 128'd0, hp2 = (m_sel >= 3) ? hv[m_sel - 2] : 128'd0, hp3 = hv[1];
+    gfmul2 u0 (.clk(clk), .iv(issue), .a(x0), .b(hp0), .ov(mv0), .p(mp0));
+    gfmul2 u1 (.clk(clk), .iv(issue && m_sel >= 2), .a(x1), .b(hp1), .ov(mv1), .p(mp1));
+    gfmul2 u2 (.clk(clk), .iv(issue && m_sel >= 3), .a(x2), .b(hp2), .ov(mv2), .p(mp2));
+    gfmul2 u3 (.clk(clk), .iv(issue && m_sel == 4), .a(x3), .b(hp3), .ov(mv3), .p(mp3));
+    reg  [127:0] tg [0:7]; reg [3:0] tg_w = 0, tg_r = 0;                                  // tag FIFO (per frame, in order)
+    initial for (fk = 0; fk < 8; fk = fk + 1) tg[fk] = 0;
+    reg  [31:0]  c_fr = 0, c_esp = 0, c_stall = 0;
+    always @(posedge clk) begin
+        for (bk = 0; bk < 4; bk = bk + 1) if (bk < nblk) begin gb[gw[6:0] + bk[6:0]] <= wb[bk]; gl[gw[6:0] + bk[6:0]] <= wl[bk]; end
+        gw <= gw + {5'd0, nblk};
+        if (e_v && e_j0) begin fi_ej0[fi_w[2:0]] <= bswap(ks0); fi_sa[fi_w[2:0]] <= e_sa; fi_w <= fi_w + 4'd1; end
+        if (!g_busy) begin
+            if (fi_w != fi_r) begin g_busy <= 1'b1; g_hload <= 2'd2; gh_sa <= fi_sa[fi_r[2:0]]; Y <= 128'd0; g_phase <= 1'b0; end
+        end else if (g_hload != 2'd0) begin
+            g_hload <= g_hload - 2'd1;
+            if (g_hload == 2'd1) begin hv[1] <= q_h1; hv[2] <= q_h2; hv[3] <= q_h3; hv[4] <= q_h4; end   // address set two cycles ago
+        end else begin
+            if (issue) begin gr <= gr + {5'd0, m_sel}; g_last <= (m_sel == 3'd1) ? h_last0 : (m_sel == 3'd2) ? h_last1 : (m_sel == 3'd3) ? h_last2 : h_last3; end
+            g_phase <= issue ? 1'b1 : (mv0 ? 1'b0 : g_phase);
+            if (mv0) begin
+                Y <= Ynew;
+                if (g_last) begin tg[tg_w[2:0]] <= Ynew ^ fi_ej0[fi_r[2:0]]; tg_w <= tg_w + 4'd1; fi_r <= fi_r + 4'd1; g_busy <= 1'b0; end
+            end
+        end
+    end
+    // ---------------- D2: ciphertext waits for the tag ----------------
+    wire [255:0] g_in; wire [CTW-1:0] g_ctl;
+    dlye #(256 + CTW, D2) d2 (.clk(clk), .en(en), .d({e_word, e_ctl}), .q({g_in, g_ctl}));
+    wire g_v = g_ctl[CTW-1], g_sop = g_ctl[CTW-2], g_icv0 = g_ctl[CTW-18], g_icv1 = g_ctl[CTW-19];
+    wire [4:0] g_ofs = g_ctl[CTW-20 -: 5];
+    wire g_ovalid = g_ctl[CTW-25], g_olast = g_ctl[CTW-26]; wire [5:0] g_olb = g_ctl[CTW-27 -: 6]; wire [3:0] g_s = g_ctl[CTW-33 -: 4];
+    wire g_esp = g_ctl[CTW-37], g_err = g_ctl[CTW-38], g_lastsw = g_ctl[0];
+    wire [127:0] tag = tg[tg_r[2:0]];
+    wire         tag_ok = (tg_w != tg_r);
+    assign tag_wait = g_v && g_icv0 && !tag_ok;                   // the ICV word may not pass before its tag exists
+    reg  [255:0] g_word; integer tb; reg [5:0] pos;
+    always @* begin
+        g_word = g_in;
+        for (tb = 0; tb < 16; tb = tb + 1) begin
+            pos = {1'b0, g_ofs} + tb;
+            if (g_icv0 && pos < 32)  g_word[8*pos[4:0] +: 8] = tag[127 - 8*tb -: 8];
+            if (g_icv1 && pos >= 32) g_word[8*pos[4:0] +: 8] = tag[127 - 8*tb -: 8];
+        end
+    end
+    always @(posedge clk) begin
+        if (tag_wait) c_stall <= c_stall + 32'd1;
+        if (en && g_v && g_icv1) tg_r <= tg_r + 4'd1;                                   // the tag is consumed with its last word
+        else if (en && g_v && g_icv0 && !(g_ofs > 5'd16)) tg_r <= tg_r + 4'd1;
+        if (en && g_v && g_sop) begin c_fr <= c_fr + 32'd1; if (g_esp) c_esp <= c_esp + 32'd1; end
+    end
+    // ---------------- H: shift back by s (output word w = shifted words w, w+1), output FIFO ----------------
+    reg          h_hv = 0, h_hsop = 0, h_holast = 0, h_herr = 0; reg [5:0] h_holb = 0; reg [3:0] h_hs = 0; reg [255:0] h_hold = 0;
+    wire [511:0] h_win  = {g_word, h_hold};
+    wire [255:0] h_out  = h_win >> (8 * h_hs);                                            // held word with the arriving one as successor
+    wire [511:0] h_win2 = {256'd0, g_word};
+    wire [255:0] h_out2 = h_win2 >> (8 * g_s);                                            // arriving last word (no successor)
+    wire         emit_hold = en && g_v && h_hv;
+    wire         emit_new  = en && g_v && g_lastsw && g_ovalid;
+    reg  [264:0] of [0:63]; reg [6:0] of_w = 0, of_r = 0;
+    initial for (fk = 0; fk < 64; fk = fk + 1) of[fk] = 0;
+    wire [6:0]   of_cnt = of_w - of_r;
+    assign afull = (of_cnt > 7'd48);
+    always @(posedge clk) begin
+        if (emit_hold) of[of_w[5:0]] <= {h_herr, h_hsop, h_holast, h_holb, h_out};
+        if (emit_new)  of[of_w[5:0] + {5'd0, emit_hold}] <= {g_err, g_sop, g_olast, g_olb, h_out2};
+        of_w <= of_w + {6'd0, emit_hold} + {6'd0, emit_new};
+        if (en && g_v) begin h_hv <= g_ovalid && !g_lastsw; h_hold <= g_word; h_hsop <= g_sop; h_holast <= g_olast; h_holb <= g_olb; h_hs <= g_s; h_herr <= g_err; end
+        if (ov && ordy) of_r <= of_r + 7'd1;
+    end
+    assign ov = (of_cnt != 7'd0);
+    assign {oerr, osop, oeop, olb, od} = of[of_r[5:0]];
+    assign n_frames = c_fr; assign n_esp = c_esp; assign dbg = {c_stall[15:0], gcnt, 1'b0, of_cnt};
+endmodule
+
+module dlye #(parameter W = 1, N = 1) (input wire clk, input wire en, input wire [W-1:0] d, output wire [W-1:0] q);
+    reg [W-1:0] r [0:N-1]; integer k;
+    initial for (k = 0; k < N; k = k + 1) r[k] = {W{1'b0}};
+    always @(posedge clk) if (en) begin r[0] <= d; for (k = 1; k < N; k = k + 1) r[k] <= r[k-1]; end
+    assign q = r[N-1];
+endmodule
+
+// ESP decryption engine on the fabric receive side (between rx_mac and the forwarding engine). A VXLAN frame whose inner
+// IP header carries ESP (protocol 50) with an SPI whose low bits select an SA with that SPI is decrypted in place: the
+// first four words are parsed, the words then run one word behind the input (the frame length, hence the position of the
+// last ciphertext block and of the 16-byte ICV, is only known when the next word or the end arrives), AES-CTR with the SA's
+// keys, GHASH over SPI||seq and the ciphertext, ICV stripped (the frame shrinks by 16 bytes), tag compared when the last
+// word leaves (a mismatch sets err: the transmitter will invert the FCS). With the last word: sb_esp (it was ESP), sb_ok,
+// sb_nh / sb_pad (next header and pad length from the decrypted trailer) and sb_sa, for the editor's ESP removal.
+// Per SA: 15 round keys (rk_*), word 0 {salt[127:96], spi[95:64], valid[63]}, words 1..4 H^1..H^4 (sa_*).
+module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
+    input  wire           clk,
+    input  wire           rk_we,
+    input  wire [SAW-1:0] rk_sa,
+    input  wire [3:0]     rk_st,
+    input  wire [127:0]   rk_d,
+    input  wire           sa_we,
+    input  wire [SAW-1:0] sa_wa,
+    input  wire [2:0]     sa_ws,
+    input  wire [127:0]   sa_wd,
+    input  wire           iv, isop, ieop, ierr,
+    input  wire [5:0]     ilb,
+    input  wire [255:0]   id,
+    output wire           irdy,
+    output wire           ov, osop, oeop, oerr,
+    output wire [5:0]     olb,
+    output wire [255:0]   od,
+    output wire           sb_esp, sb_ok,             // valid with the eop word
+    output wire [7:0]     sb_nh,
+    output wire [1:0]     sb_pad,
+    output wire [SAW-1:0] sb_sa,
+    input  wire           ordy,
+    output wire [31:0]    n_frames, n_esp, n_bad, dbg
+);
+    function [127:0] bswap; input [127:0] x; integer i; begin for (i = 0; i < 16; i = i + 1) bswap[8*i +: 8] = x[8*(15-i) +: 8]; end endfunction
+    integer fk;
+    // ---------------- SA table ----------------
+    wire [127:0] q_sa0, q_h1, q_h2, q_h3, q_h4;
+    reg  [SAW-1:0] gh_sa = 0;
+    wire [SAW-1:0] pa_sa;                                          // SA of the frame being parsed (SPI low bits)
+    sdp_ram #(128, SAW) r_sa0 (.clk(clk), .we(sa_we && sa_ws == 3'd0), .waddr(sa_wa), .wdata(sa_wd), .raddr(pa_sa), .q(q_sa0));
+    sdp_ram #(128, SAW) r_h1 (.clk(clk), .we(sa_we && sa_ws == 3'd1), .waddr(sa_wa), .wdata(sa_wd), .raddr(gh_sa), .q(q_h1));
+    sdp_ram #(128, SAW) r_h2 (.clk(clk), .we(sa_we && sa_ws == 3'd2), .waddr(sa_wa), .wdata(sa_wd), .raddr(gh_sa), .q(q_h2));
+    sdp_ram #(128, SAW) r_h3 (.clk(clk), .we(sa_we && sa_ws == 3'd3), .waddr(sa_wa), .wdata(sa_wd), .raddr(gh_sa), .q(q_h3));
+    sdp_ram #(128, SAW) r_h4 (.clk(clk), .we(sa_we && sa_ws == 3'd4), .waddr(sa_wa), .wdata(sa_wd), .raddr(gh_sa), .q(q_h4));
+    // ---------------- flow control ----------------
+    wire         afull, gfull, tag_wait, c_flush;
+    wire         en  = !afull && !gfull && !tag_wait;
+    wire         adv = en && !c_flush;
+    assign irdy = adv;
+    // ---------------- A: input register, parse of the first four words ----------------
+    reg          a_v = 0, a_sop = 0, a_eop = 0, a_err = 0; reg [5:0] a_lb = 0; reg [255:0] a_d = 0;
+    reg  [255:0] dm; integer bi;
+    always @* begin dm = id; for (bi = 0; bi < 32; bi = bi + 1) if (ieop && bi >= ilb) dm[8*bi +: 8] = 8'd0; end
+    reg  [255:0] w0 = 0, w1 = 0, w2 = 0; reg [1:0] widx = 0; reg inframe = 0, launched = 0;
+    wire         launch = a_v && !(launched && !a_sop) && ((inframe && widx == 2'd3) || (a_eop && (a_sop || widx != 2'd3)));
+    wire [1023:0] Fx = a_sop ? {768'd0, a_d} : (widx == 2'd1 ? {512'd0, a_d, w0} : (widx == 2'd2 ? {256'd0, a_d, w1, w0} : {a_d, w2, w1, w0}));
+    always @(posedge clk) if (adv) begin
+        a_v <= iv; a_sop <= isop; a_eop <= ieop; a_err <= ierr; a_lb <= ilb; a_d <= dm;
+    end
+    always @(posedge clk) if (adv && a_v) begin
+        if (a_sop) begin w0 <= a_d; widx <= 2'd1; inframe <= !a_eop; launched <= launch; end
+        else begin if (widx == 2'd1) w1 <= a_d; if (widx == 2'd2) w2 <= a_d; if (widx != 2'd3) widx <= widx + 2'd1; if (a_eop) inframe <= 1'b0; if (launch) launched <= 1'b1; end
+    end
+    wire        p_vx   = (Fx[8*12 +: 16] == 16'h0008) && (Fx[8*23 +: 8] == 8'd17) && ({Fx[8*36 +: 8], Fx[8*37 +: 8]} == 16'd4789);
+    wire        p_v4   = (Fx[8*62 +: 16] == 16'h0008) && (Fx[8*64 +: 8] == 8'h45);
+    wire        p_v6   = (Fx[8*62 +: 16] == 16'hDD86) && (Fx[8*64 + 4 +: 4] == 4'd6);
+    wire [7:0]  p_iplen = p_v6 ? 8'd40 : 8'd20;
+    wire        p_esp  = p_vx && ((p_v4 && Fx[8*73 +: 8] == 8'd50) || (p_v6 && Fx[8*70 +: 8] == 8'd50));
+    wire [7:0]  p_e    = 8'd64 + p_iplen;                                            // ESP header offset
+    wire [31:0] p_spi  = {Fx[8*p_e +: 8], Fx[8*(p_e+1) +: 8], Fx[8*(p_e+2) +: 8], Fx[8*(p_e+3) +: 8]};
+    wire [31:0] p_seq  = {Fx[8*(p_e+4) +: 8], Fx[8*(p_e+5) +: 8], Fx[8*(p_e+6) +: 8], Fx[8*(p_e+7) +: 8]};
+    wire [63:0] p_iv   = {Fx[8*(p_e+8) +: 8], Fx[8*(p_e+9) +: 8], Fx[8*(p_e+10) +: 8], Fx[8*(p_e+11) +: 8], Fx[8*(p_e+12) +: 8], Fx[8*(p_e+13) +: 8], Fx[8*(p_e+14) +: 8], Fx[8*(p_e+15) +: 8]};
+    // parse result registered at launch, SA entry read in the following cycle, frame constants complete two cycles after launch
+    reg         l_v = 0, l_esp = 0; reg [31:0] l_spi = 0, l_seq = 0; reg [63:0] l_iv = 0; reg [7:0] l_p = 0;
+    assign pa_sa = l_spi[SAW-1:0];
+    always @(posedge clk) if (adv) begin l_v <= launch; if (launch) begin l_esp <= p_esp; l_spi <= p_spi; l_seq <= p_seq; l_iv <= p_iv; l_p <= p_e + 8'd16; end end
+    reg         pr_esp = 0; reg [SAW-1:0] pr_sa = 0; reg [3:0] pr_s = 0; reg [7:0] pr_p = 0, pr_p1 = 0; reg [3:0] pr_p16 = 0; reg [63:0] pr_iv = 0; reg [31:0] pr_spi = 0, pr_seq = 0, pr_salt = 0;
+    reg         m_v = 0;                                                             // one more cycle: the SA entry is in q_sa0 now
+    always @(posedge clk) if (adv) begin
+        m_v <= l_v;
+        if (m_v) begin
+            pr_esp <= l_esp && q_sa0[63] && (q_sa0[95:64] == l_spi); pr_sa <= l_spi[SAW-1:0]; pr_salt <= q_sa0[127:96];
+            pr_s <= l_esp ? (4'd0 - l_p[3:0]) : 4'd0; pr_p <= l_p; pr_p1 <= l_p + {4'd0, (4'd0 - l_p[3:0])}; pr_p16 <= (l_p + {4'd0, (4'd0 - l_p[3:0])}) >> 4;
+            pr_iv <= l_iv; pr_spi <= l_spi; pr_seq <= l_seq;
+        end
+    end
+    // the frame constants used by C are taken over when its sop word is processed (the parse may already hold the next frame)
+    reg         fc_esp = 0; reg [SAW-1:0] fc_sa = 0; reg [3:0] fc_s = 0; reg [7:0] fc_p = 0, fc_p1 = 0; reg [3:0] fc_p16 = 0; reg [63:0] fc_iv = 0; reg [31:0] fc_spi = 0, fc_seq = 0, fc_salt = 0;
+    wire        ld;
+    wire        f_esp = ld ? pr_esp : fc_esp; wire [SAW-1:0] f_sa = ld ? pr_sa : fc_sa; wire [3:0] f_s = ld ? pr_s : fc_s; wire [7:0] f_p = ld ? pr_p : fc_p, f_p1 = ld ? pr_p1 : fc_p1;
+    wire [3:0]  f_p16 = ld ? pr_p16 : fc_p16; wire [63:0] f_iv = ld ? pr_iv : fc_iv; wire [31:0] f_spi = ld ? pr_spi : fc_spi, f_seq = ld ? pr_seq : fc_seq, f_salt = ld ? pr_salt : fc_salt;
+    always @(posedge clk) if (ld) begin fc_esp <= pr_esp; fc_sa <= pr_sa; fc_s <= pr_s; fc_p <= pr_p; fc_p1 <= pr_p1; fc_p16 <= pr_p16; fc_iv <= pr_iv; fc_spi <= pr_spi; fc_seq <= pr_seq; fc_salt <= pr_salt; end
+    // ---------------- D0: the words wait for the parse (launch at word 3, +2 cycles) ----------------
+    wire         b_v, b_sop, b_eop, b_err; wire [5:0] b_lb; wire [255:0] b_d;
+    dlye #(1+1+1+1+6+256, 6) d0 (.clk(clk), .en(adv), .d({a_v, a_sop, a_eop, a_err, a_lb, a_d}), .q({b_v, b_sop, b_eop, b_err, b_lb, b_d}));
+    // ---------------- L: one-word lookback (the held word is processed when its successor, or its own eop, is known) ----------------
+    reg          h_v = 0, h_sop = 0, h_eop = 0, h_err = 0; reg [5:0] h_lb = 0; reg [255:0] h_d = 0; reg [9:0] h_k = 0;   // h_k: index of the held word
+    wire         nxt_here = adv && b_v;                                                // the successor arrives now
+    wire         proc = h_v && (h_eop || nxt_here) && en && !c_flush;                 // process the held word
+    assign       ld = proc && h_sop;
+    wire         len_known = h_eop || (nxt_here && b_eop);
+    wire [13:0]  len = h_eop ? {h_k, 5'd0} + {8'd0, h_lb} : {h_k + 10'd1, 5'd0} + {8'd0, b_lb};
+    always @(posedge clk) begin
+        if (nxt_here && en) begin h_v <= 1'b1; h_sop <= b_sop; h_eop <= b_eop; h_err <= b_err; h_lb <= b_lb; h_d <= b_d; h_k <= b_sop ? 10'd0 : h_k + 10'd1; end
+        else if (proc && h_eop) h_v <= 1'b0;
+    end
+    // ---------------- C: shift by s, lane control, keystream issue ----------------
+    reg  [255:0] c_prev = 0; reg [9:0] c_w = 0; reg c_fl = 0; reg [13:0] c_len = 0;
+    wire         c_go  = proc || (en && c_fl);
+    wire [9:0]   w     = c_w;
+    wire [13:0]  lenc  = c_fl ? c_len : len;                                          // frame length (valid when known)
+    wire         known = c_fl || len_known;
+    wire [255:0] cur   = c_fl ? 256'd0 : h_d;
+    wire [511:0] win   = {cur, c_prev};
+    wire [255:0] sh    = win >> (8 * (6'd32 - {2'd0, f_s}));
+    wire [14:0]  shlen = {1'b0, lenc} + {11'd0, f_s};
+    wire [9:0]   nsw   = (shlen + 15'd31) >> 5;
+    wire         last_sw = known && (w == nsw - 10'd1);
+    wire [13:0]  ct_end = lenc - 14'd16;                                              // original offset where the ICV starts
+    wire [13:0]  out_len = f_esp ? lenc - 14'd16 : lenc;
+    wire [9:0]   now = (out_len + 14'd31) >> 5;
+    wire signed [11:0] j0 = $signed({1'b0, w, 1'b0}) - $signed({8'd0, f_p16});
+    wire signed [11:0] j1 = j0 + 12'sd1;
+    wire [13:0]  st0 = {w, 5'd0} - {10'd0, f_s}, st1 = st0 + 14'd16;                 // original offsets of the two lanes
+    wire         rng0 = f_esp && j0 >= 0 && (!known || st0 < ct_end);
+    wire         rng1 = f_esp && j1 >= 0 && (!known || st1 < ct_end);
+    wire [4:0]   nby0 = (!known || ct_end - st0 >= 14'd16) ? 5'd16 : ct_end[4:0] - st0[4:0];
+    wire [4:0]   nby1 = (!known || ct_end - st1 >= 14'd16) ? 5'd16 : ct_end[4:0] - st1[4:0];
+    wire         aad  = (rng0 && j0 == 0) || (rng1 && j1 == 0);
+    wire         lenb = known && ((rng0 && ct_end - st0 <= 14'd16) || (rng1 && ct_end - st1 <= 14'd16));
+    wire [13:0]  icv_sh = ct_end + {10'd0, f_s};                                      // shifted offset of the ICV
+    wire         icv0 = f_esp && known && (w == icv_sh[13:5]);
+    wire         icv1 = f_esp && known && (w == icv_sh[13:5] + 10'd1) && (icv_sh[4:0] > 5'd16);
+    wire [13:0]  nh_sh = icv_sh - 14'd1, pad_sh = icv_sh - 14'd2;
+    wire         nh_here = f_esp && known && (w == nh_sh[13:5]), pad_here = f_esp && known && (w == pad_sh[13:5]);
+    wire         o_valid = !known || (w < now), o_last = known && (w == now - 10'd1);
+    wire [5:0]   o_lb = o_last ? (out_len[4:0] == 5'd0 ? 6'd32 : {1'b0, out_len[4:0]}) : 6'd32;
+    wire [13:0]  lc = lenc - {6'd0, f_p} - 14'd16;                                     // ciphertext length
+    localparam CTW = 1+1+1+1+5+5+1+1+1+1+1+5+1+5+1+5+1+1+6+4+1+1+64+14+SAW+1;
+    wire [CTW-1:0] c_ctl = {c_go, (w == 10'd0), rng1, rng0, nby1, nby0, aad, lenb, (w == 10'd0) && f_esp, icv0, icv1, icv_sh[4:0], nh_here, nh_sh[4:0], pad_here, pad_sh[4:0],
+                            o_valid, o_last, o_lb, f_s, f_esp, h_err && proc, f_spi, f_seq, lc, f_sa, last_sw};
+    always @(posedge clk) if (c_go) begin
+        c_prev <= cur;
+        if (last_sw) begin c_w <= 10'd0; c_fl <= 1'b0; end
+        else begin c_w <= c_w + 10'd1; if (proc && h_eop) begin c_fl <= 1'b1; c_len <= len; end end
+    end
+    assign c_flush = c_fl;
+    wire [127:0] ctr0 = bswap({f_salt, f_iv, (w == 10'd0) ? 32'd1 : 32'd2 + {20'd0, j0}});
+    wire [127:0] ctr1 = bswap({f_salt, f_iv, 32'd2 + {20'd0, j1}});
+    wire         ks0_v, ks1_v; wire [127:0] ks0, ks1;
+    aes256_pipe #(SAW) aes0 (.clk(clk), .en(en), .rk_we(rk_we), .rk_sa(rk_sa), .rk_st(rk_st), .rk_d(rk_d), .iv(c_go && f_esp && (w == 10'd0 || rng0)), .isa(f_sa), .ib(ctr0), .ov(ks0_v), .ob(ks0));
+    aes256_pipe #(SAW) aes1 (.clk(clk), .en(en), .rk_we(rk_we), .rk_sa(rk_sa), .rk_st(rk_st), .rk_d(rk_d), .iv(c_go && f_esp && rng1), .isa(f_sa), .ib(ctr1), .ov(ks1_v), .ob(ks1));
+    // ---------------- D1 / E: decrypt, GHASH over the ciphertext, ICV and trailer bytes ----------------
+    wire [255:0] e_in; wire [CTW-1:0] e_ctl;
+    dlye #(256 + CTW, D1) d1 (.clk(clk), .en(en), .d({sh, c_ctl}), .q({e_in, e_ctl}));
+    wire e_v = e_ctl[CTW-1] && en, e_rng1 = e_ctl[CTW-3], e_rng0 = e_ctl[CTW-4];
+    wire [4:0] e_nby1 = e_ctl[CTW-5 -: 5], e_nby0 = e_ctl[CTW-10 -: 5];
+    wire e_aad = e_ctl[CTW-15], e_lenb = e_ctl[CTW-16], e_j0 = e_ctl[CTW-17], e_icv0 = e_ctl[CTW-18], e_icv1 = e_ctl[CTW-19];
+    wire [4:0] e_iofs = e_ctl[CTW-20 -: 5]; wire e_nhh = e_ctl[CTW-25]; wire [4:0] e_nhofs = e_ctl[CTW-26 -: 5]; wire e_padh = e_ctl[CTW-31]; wire [4:0] e_padofs = e_ctl[CTW-32 -: 5];
+    wire [63:0] e_spiseq = e_ctl[CTW-51 -: 64];
+    wire [13:0] e_lc = e_ctl[SAW+1 +: 14];
+    wire [SAW-1:0] e_sa = e_ctl[1 +: SAW];
+    wire e_lastsw = e_ctl[0];
+    reg  [255:0] e_word; integer q;
+    always @* begin
+        e_word = e_in;
+        for (q = 0; q < 16; q = q + 1) begin
+            if (e_rng0 && q < e_nby0) e_word[8*q +: 8] = e_in[8*q +: 8] ^ ks0[8*q +: 8];
+            if (e_rng1 && q < e_nby1) e_word[128 + 8*q +: 8] = e_in[128 + 8*q +: 8] ^ ks1[8*q +: 8];
+        end
+    end
+    // ciphertext blocks for GHASH come from the input word with the bytes beyond the ciphertext zeroed
+    reg  [127:0] cb0, cb1; integer cq;
+    always @* begin
+        cb0 = 128'd0; cb1 = 128'd0;
+        for (cq = 0; cq < 16; cq = cq + 1) begin if (cq < e_nby0) cb0[8*cq +: 8] = e_in[8*cq +: 8]; if (cq < e_nby1) cb1[8*cq +: 8] = e_in[128 + 8*cq +: 8]; end
+    end
+    wire [127:0] blk_aad = {e_spiseq, 64'd0};
+    wire [127:0] blk_len = {64'd64, 47'd0, e_lc, 3'd0};
+    wire [2:0]   nblk = {2'd0, e_v && e_aad} + {2'd0, e_v && e_rng0} + {2'd0, e_v && e_rng1} + {2'd0, e_v && e_lenb};
+    reg  [127:0] wb [0:3]; reg [3:0] wl; integer bk;
+    always @* begin
+        bk = 0; wb[0] = 0; wb[1] = 0; wb[2] = 0; wb[3] = 0; wl = 4'd0;
+        if (e_v && e_aad)  begin wb[bk] = blk_aad; bk = bk + 1; end
+        if (e_v && e_rng0) begin wb[bk] = bswap(cb0); bk = bk + 1; end
+        if (e_v && e_rng1) begin wb[bk] = bswap(cb1); bk = bk + 1; end
+        if (e_v && e_lenb) begin wb[bk] = blk_len; wl[bk] = 1'b1; bk = bk + 1; end
+    end
+    // per-frame collection of the received ICV and the trailer bytes, pushed with the frame's last shifted word
+    reg  [127:0] fr_icv = 0; reg [7:0] fr_nh = 0; reg [1:0] fr_pad = 0;
+    reg  [127:0] fx_icv [0:7]; reg [7:0] fx_nh [0:7]; reg [1:0] fx_pad [0:7]; reg fx_esp [0:7]; reg [3:0] fx_w = 0, fx_r = 0;
+    initial for (fk = 0; fk < 8; fk = fk + 1) begin fx_icv[fk] = 0; fx_nh[fk] = 0; fx_pad[fk] = 0; fx_esp[fk] = 0; end
+    reg  [127:0] icv_acc; integer tb; reg [5:0] pos;
+    always @* begin
+        icv_acc = fr_icv;
+        for (tb = 0; tb < 16; tb = tb + 1) begin
+            pos = {1'b0, e_iofs} + tb;
+            if (e_icv0 && pos < 32)  icv_acc[127 - 8*tb -: 8] = e_in[8*pos[4:0] +: 8];
+            if (e_icv1 && pos >= 32) icv_acc[127 - 8*tb -: 8] = e_in[8*pos[4:0] +: 8];
+        end
+    end
+    reg  [127:0] fi_ej0 [0:7]; reg [SAW-1:0] fi_sa [0:7]; reg [3:0] fi_w = 0, fi_r = 0;
+    initial for (fk = 0; fk < 8; fk = fk + 1) begin fi_ej0[fk] = 0; fi_sa[fk] = 0; end
+    reg  [127:0] gb [0:127]; reg gl [0:127]; reg [7:0] gw = 0, gr = 0;
+    initial for (fk = 0; fk < 128; fk = fk + 1) begin gb[fk] = 0; gl[fk] = 0; end
+    wire [7:0]   gcnt = gw - gr;
+    assign gfull = (gcnt > 8'd100);
+    reg          g_busy = 0, g_phase = 0, g_last = 0; reg [1:0] g_hload = 0; reg [127:0] Y = 0; reg [127:0] hv [1:4];
+    initial begin hv[1] = 0; hv[2] = 0; hv[3] = 0; hv[4] = 0; end
+    wire [6:0] ga0 = gr[6:0], ga1 = gr[6:0] + 7'd1, ga2 = gr[6:0] + 7'd2, ga3 = gr[6:0] + 7'd3;
+    wire h_last0 = gl[ga0], h_last1 = gl[ga1], h_last2 = gl[ga2], h_last3 = gl[ga3];
+    wire [2:0] m_sel = (gcnt >= 1 && h_last0) ? 3'd1 : (gcnt >= 2 && h_last1) ? 3'd2 : (gcnt >= 3 && h_last2) ? 3'd3 : (gcnt >= 4) ? 3'd4 : 3'd0;
+    wire       mv0, mv1, mv2, mv3; wire [127:0] mp0, mp1, mp2, mp3;
+    wire [127:0] Ynew = mp0 ^ (mv1 ? mp1 : 128'd0) ^ (mv2 ? mp2 : 128'd0) ^ (mv3 ? mp3 : 128'd0);
+    wire       issue = g_busy && (g_hload == 2'd0) && (m_sel != 3'd0) && (!g_phase || (mv0 && !g_last));
+    wire [127:0] x0 = (mv0 ? Ynew : Y) ^ gb[ga0], x1 = gb[ga1], x2 = gb[ga2], x3 = gb[ga3];
+    wire [127:0] hp0 = hv[m_sel], hp1 = (m_sel >= 2) ? hv[m_sel - 1] : 128'd0, hp2 = (m_sel >= 3) ? hv[m_sel - 2] : 128'd0, hp3 = hv[1];
+    gfmul2 u0 (.clk(clk), .iv(issue), .a(x0), .b(hp0), .ov(mv0), .p(mp0));
+    gfmul2 u1 (.clk(clk), .iv(issue && m_sel >= 2), .a(x1), .b(hp1), .ov(mv1), .p(mp1));
+    gfmul2 u2 (.clk(clk), .iv(issue && m_sel >= 3), .a(x2), .b(hp2), .ov(mv2), .p(mp2));
+    gfmul2 u3 (.clk(clk), .iv(issue && m_sel == 4), .a(x3), .b(hp3), .ov(mv3), .p(mp3));
+    reg  [127:0] tg [0:7]; reg [3:0] tg_w = 0, tg_r = 0;
+    initial for (fk = 0; fk < 8; fk = fk + 1) tg[fk] = 0;
+    reg  [31:0]  c_fr = 0, c_esp = 0, c_bad = 0, c_stall = 0;
+    wire e_esp = e_ctl[CTW-49];
+    always @(posedge clk) begin
+        for (bk = 0; bk < 4; bk = bk + 1) if (bk < nblk) begin gb[gw[6:0] + bk[6:0]] <= wb[bk]; gl[gw[6:0] + bk[6:0]] <= wl[bk]; end
+        gw <= gw + {5'd0, nblk};
+        if (e_v && e_j0) begin fi_ej0[fi_w[2:0]] <= bswap(ks0); fi_sa[fi_w[2:0]] <= e_sa; fi_w <= fi_w + 4'd1; end
+        if (e_v) begin
+            if (e_icv0 || e_icv1) fr_icv <= icv_acc;
+            if (e_nhh)  fr_nh  <= e_word[8*e_nhofs +: 8];
+            if (e_padh) fr_pad <= e_word[8*e_padofs +: 2];
+            if (e_lastsw && e_esp) begin fx_icv[fx_w[2:0]] <= (e_icv0 || e_icv1) ? icv_acc : fr_icv; fx_nh[fx_w[2:0]] <= e_nhh ? e_word[8*e_nhofs +: 8] : fr_nh;
+                                         fx_pad[fx_w[2:0]] <= e_padh ? e_word[8*e_padofs +: 2] : fr_pad; fx_w <= fx_w + 4'd1; end
+        end
+        if (!g_busy) begin
+            if (fi_w != fi_r) begin g_busy <= 1'b1; g_hload <= 2'd2; gh_sa <= fi_sa[fi_r[2:0]]; Y <= 128'd0; g_phase <= 1'b0; end
+        end else if (g_hload != 2'd0) begin
+            g_hload <= g_hload - 2'd1;
+            if (g_hload == 2'd1) begin hv[1] <= q_h1; hv[2] <= q_h2; hv[3] <= q_h3; hv[4] <= q_h4; end
+        end else begin
+            if (issue) begin gr <= gr + {5'd0, m_sel}; g_last <= (m_sel == 3'd1) ? h_last0 : (m_sel == 3'd2) ? h_last1 : (m_sel == 3'd3) ? h_last2 : h_last3; end
+            g_phase <= issue ? 1'b1 : (mv0 ? 1'b0 : g_phase);
+            if (mv0) begin
+                Y <= Ynew;
+                if (g_last) begin tg[tg_w[2:0]] <= Ynew ^ fi_ej0[fi_r[2:0]]; tg_w <= tg_w + 4'd1; fi_r <= fi_r + 4'd1; g_busy <= 1'b0; end
+            end
+        end
+    end
+    // ---------------- D2 / G: the plaintext waits for the tag; the ICV is compared when the frame's last output word passes ----------------
+    wire [255:0] g_in; wire [CTW-1:0] g_ctl;
+    dlye #(256 + CTW, D2) d2 (.clk(clk), .en(en), .d({e_word, e_ctl}), .q({g_in, g_ctl}));
+    wire g_v = g_ctl[CTW-1], g_sop = g_ctl[CTW-2];
+    wire g_ovalid_r = g_ctl[CTW-37], g_olast = g_ctl[CTW-38]; wire [5:0] g_olb = g_ctl[CTW-39 -: 6]; wire [3:0] g_s = g_ctl[CTW-45 -: 4];
+    wire g_esp = g_ctl[CTW-49], g_err = g_ctl[CTW-50], g_lastsw = g_ctl[0];
+    wire [SAW-1:0] g_sa = g_ctl[1 +: SAW];
+    wire         tag_ok = (tg_w != tg_r), fx_ok = (fx_w != fx_r);
+    wire         g_fin = g_v && g_esp && g_lastsw;                                   // last shifted word of an ESP frame: verdict needed
+    assign tag_wait = g_fin && !(tag_ok && fx_ok);
+    wire         icv_good = (tg[tg_r[2:0]] == fx_icv[fx_r[2:0]]);
+    always @(posedge clk) begin
+        if (tag_wait) c_stall <= c_stall + 32'd1;
+        if (en && g_fin) begin tg_r <= tg_r + 4'd1; fx_r <= fx_r + 4'd1; if (!icv_good) c_bad <= c_bad + 32'd1; end
+        if (en && g_v && g_sop) begin c_fr <= c_fr + 32'd1; if (g_esp) c_esp <= c_esp + 32'd1; end
+    end
+    // ---------------- H: shift back, output FIFO (with the sideband on the eop word) ----------------
+    reg          h_hv = 0, h_hsop = 0, h_holast = 0, h_herr = 0; reg [5:0] h_holb = 0; reg [3:0] h_hs = 0; reg [255:0] h_hold = 0;
+    wire [511:0] h_win  = {g_in, h_hold};
+    wire [255:0] h_out  = h_win >> (8 * h_hs);
+    wire [511:0] h_win2 = {256'd0, g_in};
+    wire [255:0] h_out2 = h_win2 >> (8 * g_s);
+    wire         emit_hold = en && g_v && h_hv;
+    wire         emit_new  = en && g_v && g_lastsw && g_ovalid_r;
+    // the verdict belongs to the frame whose last shifted word is passing: it reaches the eop entry (held or new) in this cycle
+    wire         bad = g_fin && !icv_good;
+    wire [SAW+11:0] sb = {g_esp && g_lastsw, g_esp && !bad, fx_nh[fx_r[2:0]], fx_pad[fx_r[2:0]], g_sa};
+    reg  [264+SAW+12:0] of [0:63]; reg [6:0] of_w = 0, of_r = 0;
+    initial for (fk = 0; fk < 64; fk = fk + 1) of[fk] = 0;
+    wire [6:0]   of_cnt = of_w - of_r;
+    assign afull = (of_cnt > 7'd48);
+    always @(posedge clk) begin
+        if (emit_hold) of[of_w[5:0]] <= {(h_holast && g_lastsw) ? sb : {(SAW+12){1'b0}}, h_herr || (h_holast && g_lastsw && bad), h_hsop, h_holast, h_holb, h_out};
+        if (emit_new)  of[of_w[5:0] + {5'd0, emit_hold}] <= {sb, g_err || bad, g_sop, g_olast, g_olb, h_out2};
+        of_w <= of_w + {6'd0, emit_hold} + {6'd0, emit_new};
+        if (en && g_v) begin h_hv <= g_ovalid_r && !g_lastsw; h_hold <= g_in; h_hsop <= g_sop; h_holast <= g_olast; h_holb <= g_olb; h_hs <= g_s; h_herr <= g_err; end
+        if (ov && ordy) of_r <= of_r + 7'd1;
+    end
+    assign ov = (of_cnt != 7'd0);
+    assign {sb_esp, sb_ok, sb_nh, sb_pad, sb_sa, oerr, osop, oeop, olb, od} = of[of_r[5:0]];
+    assign n_frames = c_fr; assign n_esp = c_esp; assign n_bad = c_bad; assign dbg = {c_stall[15:0], gcnt, 1'b0, of_cnt};
+endmodule
