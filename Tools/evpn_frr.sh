@@ -78,10 +78,12 @@ setup() {
   ns $FAR ip link add lo5 type dummy; ns $FAR ip link set lo5 master vrfF up; ns $FAR ip addr add 10.5.5.5/8 dev lo5; ns $FAR ip addr add 2001:db8:5::5/48 dev lo5
   # mirror collector: GRE (transparent Ethernet bridging) terminated at 10.5.5.5 in vrfF, any sender; the mirrored frames count on it
   ns $FAR ip link add gretap1 type gretap local 10.5.5.5; ns $FAR ip link set gretap1 up     # unbound: the GRE lookup must match packets entering via the L3VNI bridge in vrfF
+  ns $FAR ip link add gretap6 type ip6gretap local 2001:db8:5::5; ns $FAR ip link set gretap6 up   # IPv6 GRE carrier collector
   # mirror policy for evpnd: TCP from the workloads in VNI 10100 to port 5201 -> GRE to 10.5.5.5 through the L3VNI (vrf1)
-  echo '{"sessions": {"1": {"target": "10.5.5.5", "vrf": "vrf1", "gre_src": "10.1.1.1"}},' > /tmp/evpnd-mirror.json
+  echo '{"sessions": {"1": {"target": "10.5.5.5", "vrf": "vrf1", "gre_src": "10.1.1.1"}, "2": {"target": "2001:db8:5::5", "vrf": "vrf1", "gre_src": "2001:db8:1::1"}},' > /tmp/evpnd-mirror.json
   echo ' "sas": {"7": {"key": "'$ESPKEY'", "salt": "0x'$ESPSALT'", "spi": "0x1007"}, "9": {"key": "'$ESPKEY2'", "salt": "0x'$ESPSALT2'", "spi": "0x2009"}},' >> /tmp/evpnd-mirror.json
   echo ' "rules": [{"session": 1, "from": "nic", "vni": 10100, "ip": 4, "proto": 6, "dport": 5201},' >> /tmp/evpnd-mirror.json
+  echo '           {"session": 2, "from": "nic", "vni": 10100, "ip": 6, "proto": 6, "dport": 5201},' >> /tmp/evpnd-mirror.json
   echo '           {"action": "encrypt", "sa": 7, "from": "nic", "ip": 4, "src": "192.168.82.0/24", "dst": "10.5.5.5/32"}]}' >> /tmp/evpnd-mirror.json
   # ESP peer in far: our SA 7 (SPI 0x1007) protects wl2 -> 10.5.5.5 (card encrypts, far's kernel decrypts); far encrypts the
   # replies with SPI 0x2009 = our decryption SA 9 (index = SPI low bits). rfc4106 key = AES-256 key || salt.
@@ -98,7 +100,7 @@ setup() {
   else mkvlan $NIC ctl 4000; sudo ip link set ctl netns gw; CTLMTU=1554; fi
   ns gw ip link set lo up; ns gw ip link set ctl address $GWMAC mtu $CTLMTU up; ns gw ip addr add 192.168.90.1/24 dev ctl
   ns gw ip link add vrf1 type vrf table 1001; ns gw ip link set vrf1 up
-  ns gw ip link add lo1 type dummy; ns gw ip link set lo1 master vrf1 up; ns gw ip addr add 10.1.1.1/32 dev lo1   # mirror GRE source: routable in the collector's VRF (type-5), else rp_filter at the collector drops it
+  ns gw ip link add lo1 type dummy; ns gw ip link set lo1 master vrf1 up; ns gw ip addr add 10.1.1.1/32 dev lo1; ns gw ip addr add 2001:db8:1::1/128 dev lo1   # mirror GRE sources: routable in the collector's VRF (type-5), else rp_filter at the collector drops them
   for v in 100:81 200:82; do vid=${v%:*}; net=${v#*:}
     ns gw ip link add br$vid type bridge; ns gw ip link set br$vid address $GWMAC mtu 1500 master vrf1 up   # default ageing (300 s): the card's activity bitmaps refresh entries in use
     ns gw ip addr add 192.168.$net.1/24 dev br$vid; ns gw ip addr add 2001:db8:$net::1/64 dev br$vid
@@ -297,6 +299,8 @@ iperf() {
   local mc mr
   mc=$(ns $FAR ip -s link show gretap1 | awk '/RX:/{getline; print $2}'); mr=$(sudo $B --side n | sed -n 's/.*mirrored \([0-9]*\).*/\1/p' | head -1)
   if [ "${mc:-0}" -gt 0 ]; then echo "OK    mirror: $mc GRE frames at the collector behind far ($mr frames mirrored by the card)"; else echo "FAIL  mirror: nothing at the collector (card mirrored ${mr:-?})"; fi
+  mc=$(ns $FAR ip -s link show gretap6 | awk '/RX:/{getline; print $2}')
+  if [ "${mc:-0}" -gt 0 ]; then echo "OK    mirror over an IPv6 GRE carrier: $mc frames at the IPv6 collector"; else echo "FAIL  mirror over IPv6 GRE: nothing at the IPv6 collector"; fi
 }
 bgp() {
   vty gw -c "show bgp l2vpn evpn summary" -c "show bgp vrf vrf1 ipv4 unicast summary" -c "show bgp vrf vrf1 ipv6 unicast summary" -c "show evpn vni" -c "show evpn mac vni all" -c "show evpn arp-cache vni all" -c "show ip route vrf vrf1" -c "show ipv6 route vrf vrf1"

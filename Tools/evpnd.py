@@ -222,6 +222,8 @@ class Mirror:
             for sid, s in mc.get("sessions", {}).items():
                 tgt = ipaddress.ip_address(s["target"]); vrfi = vrf_idx_by_name.get(s.get("vrf"))
                 if vrfi is None: k.warn.append(f"mirror session {sid}: VRF {s.get('vrf')} unknown"); continue
+                gsrc = s.get("gre_src", k.my_ip)
+                if ipaddress.ip_address(gsrc).version != tgt.version: k.warn.append(f"mirror session {sid}: gre_src {gsrc} must be IPv{tgt.version} like the target"); continue
                 best = None
                 for vrf, net, hops, typ in k.routes:
                     if vrf == vrfi and net.version == tgt.version and tgt in net and (best is None or net.prefixlen > best[0].prefixlen): best = (net, hops)
@@ -232,7 +234,7 @@ class Mirror:
                         if n and oif in k.l3:
                             d = k.l3[oif]; rip = k.fdb_remote.get((d["vxlan"], n[0]))
                             if rip:
-                                ent = dict(vtep_ip=rip, vtep_mac=k.underlay_mac(rip) or ZERO_MAC, vni=d["vni"], rmac=n[0], gre_sip=s.get("gre_src", k.my_ip), gre_dip=str(tgt)); break
+                                ent = dict(vtep_ip=rip, vtep_mac=k.underlay_mac(rip) or ZERO_MAC, vni=d["vni"], rmac=n[0], gre_sip=gsrc, gre_dip=str(tgt)); break
                 if ent: want["sess"][str(int(sid))] = ent
                 else: k.warn.append(f"mirror session {sid}: target {tgt} not reachable through an L3VNI -> not mirrored")
             for sid, sa in mc.get("sas", {}).items():                           # ESP SAs: {"key": 64 hex, "salt": N, "spi": N}; spi & 255 == index

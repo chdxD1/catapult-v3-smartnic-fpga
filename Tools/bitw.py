@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("qsfp40am", os.path.join(HERE, "qsfp40am.py"))
 q = importlib.util.module_from_spec(spec); spec.loader.exec_module(q)
 t = q.t
-SYSID = int(os.environ.get("BITW_SYSID", "0xCA7A0013"), 0)        # BITW_SYSID=0xCA7A000E to drive an older bitstream (tables may differ)
+SYSID = int(os.environ.get("BITW_SYSID", "0xCA7A0014"), 0)        # BITW_SYSID=0xCA7A000E to drive an older bitstream (tables may differ)
 SIDE = {"n": 0x400, "q": 0x800}
 CAP = {"n": 0x10000, "q": 0x20000}
 RATE = {"n": 201.416, "q": 161.133}
@@ -109,11 +109,17 @@ class Tables:
         self.write(TBL["sa"], base | 21, (int(salt) & 0xFFFFFFFF) << 96 | (int(spi) & 0xFFFFFFFF) << 64 | 1 << 63)
         self.st["sa"][str(idx)] = dict(key=key, salt=int(salt), spi=int(spi), seq=int(seq)); self.save()
     def session(self, idx, vtep_ip="0.0.0.0", vtep_mac="00:00:00:00:00:00", vni=0, rmac="00:00:00:00:00:00", gre_sip="0.0.0.0", gre_dip="0.0.0.0", delete=False):
-        base = (int(idx) & 15) << 1
+        """mirror session: VXLAN to vtep (mirror L3VNI vni, inner dst = the target leaf's rmac), then GRE from gre_sip to gre_dip (both IPv4 or both IPv6)"""
+        base = (int(idx) & 15) << 2
         if delete:
-            self.write(TBL["sess"], base, 0); self.write(TBL["sess"], base | 1, 0); self.st["sess"].pop(str(idx), None); self.save(); return
-        self.write(TBL["sess"], base, ip2int(gre_dip) << 96 | ip2int(gre_sip) << 64 | ip2int(vtep_ip) << 32 | (vni & 0xFFFFFF) << 8)
+            for w in range(4): self.write(TBL["sess"], base | w, 0)
+            self.st["sess"].pop(str(idx), None); self.save(); return
+        a, b = ipaddress.ip_address(gre_sip), ipaddress.ip_address(gre_dip)
+        if a.version != b.version: sys.exit(f"session {idx}: GRE source {gre_sip} and destination {gre_dip} differ in IP version")
+        v6 = a.version == 6
+        self.write(TBL["sess"], base, (0 if v6 else int(b) << 96 | int(a) << 64) | ip2int(vtep_ip) << 32 | (vni & 0xFFFFFF) << 8 | int(v6))
         self.write(TBL["sess"], base | 1, mac2int(rmac) << 80 | mac2int(vtep_mac) << 32)
+        self.write(TBL["sess"], base | 2, int(a) if v6 else 0); self.write(TBL["sess"], base | 3, int(b) if v6 else 0)
         self.st["sess"][str(idx)] = dict(vtep_ip=vtep_ip, vtep_mac=vtep_mac, vni=vni, rmac=rmac, gre_sip=gre_sip, gre_dip=gre_dip); self.save()
     # ---- entries ----
     def vlan(self, vid, valid=1, l3=0, punt=0, vrf=0, l2vni=0, svi="0.0.0.0", flood=None):

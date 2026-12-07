@@ -7,6 +7,7 @@ module tb_edit;
     reg tw_we = 0; reg [3:0] tw_sel = 0; reg [15:0] tw_addr = 0; reg [127:0] tw_data = 0;
     task tw; input [3:0] sel; input [15:0] addr; input [127:0] data; begin @(negedge clk); tw_we = 1; tw_sel = sel; tw_addr = addr; tw_data = data; @(negedge clk); tw_we = 0; end endtask
     reg [31:0] s_gdip [0:15], s_gsip [0:15], s_vip [0:15]; reg [23:0] s_vni [0:15]; reg [47:0] s_rmac [0:15], s_vmac [0:15];   // mirror sessions (table 14)
+    reg s_v6 [0:15]; reg [127:0] s_gsip6 [0:15], s_gdip6 [0:15];
     reg [31:0] e_spi [0:15], e_salt [0:15]; reg [63:0] e_seq [0:15];                                                     // ESP SAs (table 15 item 16), seq tracked here
     reg [175:0] ocq [0:4095]; integer oc_w = 0, oc_r = 0; reg [7:0] oc_sa8, oc_nh8; reg [13:0] oc_p14, oc_l14;
     reg t_enc = 0, t_pop = 0; reg [7:0] t_pnh = 0; reg [1:0] t_ppad = 0;                                                  // ESP controls for the next send
@@ -109,7 +110,7 @@ module tb_edit;
                     for (m = k; m < len - ((act == 7 && t_pop) ? t_ppad + 2 : 0); m = m + 1) ob[pos + m - k] = fb[m];
                     olen = pos + len - k - ((act == 7 && t_pop) ? t_ppad + 2 : 0);
                 end
-                11: begin
+                11: if (!s_v6[ss]) begin
                     k = dcp ? 50 : 0; inner = len - k + 38;
                     put_vxh(0, inner, s_vip[ss], s_vmac[ss], s_vni[ss]);
                     for (m = 0; m < 6; m = m + 1) begin ob[50+m] = s_rmac[ss][8*(5-m) +: 8]; ob[56+m] = RTMAC[8*(5-m) +: 8]; end
@@ -120,6 +121,16 @@ module tb_edit;
                     ob[84] = 0; ob[85] = 0; ob[86] = 8'h65; ob[87] = 8'h58;
                     for (m = k; m < len; m = m + 1) ob[88 + m - k] = fb[m];
                     olen = 88 + len - k;
+                end else begin                                                     // IPv6 GRE carrier: 40-byte header, payload length = GRE + frame
+                    k = dcp ? 50 : 0; inner = len - k + 58;
+                    put_vxh(0, inner, s_vip[ss], s_vmac[ss], s_vni[ss]);
+                    for (m = 0; m < 6; m = m + 1) begin ob[50+m] = s_rmac[ss][8*(5-m) +: 8]; ob[56+m] = RTMAC[8*(5-m) +: 8]; end
+                    ob[62] = 8'h86; ob[63] = 8'hDD;
+                    ob[64] = 8'h60; ob[65] = 0; ob[66] = 0; ob[67] = 0; ob[68] = (len - k + 4) >> 8; ob[69] = (len - k + 4) & 255; ob[70] = 47; ob[71] = 64;
+                    for (m = 0; m < 16; m = m + 1) begin ob[72+m] = s_gsip6[ss][8*(15-m) +: 8]; ob[88+m] = s_gdip6[ss][8*(15-m) +: 8]; end
+                    ob[104] = 0; ob[105] = 0; ob[106] = 8'h65; ob[107] = 8'h58;
+                    for (m = k; m < len; m = m + 1) ob[108 + m - k] = fb[m];
+                    olen = 108 + len - k;
                 end
                 10: begin
                     for (m = 0; m < 6; m = m + 1) begin ob[m] = fb[6+m]; ob[6+m] = RTMAC[8*(5-m) +: 8]; end
@@ -191,7 +202,9 @@ module tb_edit;
         repeat (3) @(posedge clk);
         for (t = 0; t < 16; t = t + 1) begin
             s_gdip[t] = $random; s_gsip[t] = $random; s_vip[t] = $random; s_vni[t] = $random; s_rmac[t] = {$random, $random}; s_vmac[t] = {$random, $random};
-            tw(14, {t[14:0], 1'b0}, {s_gdip[t], s_gsip[t], s_vip[t], s_vni[t], 8'd0}); tw(14, {t[14:0], 1'b1}, {s_rmac[t], s_vmac[t], 32'd0});
+            s_v6[t] = t[0]; s_gsip6[t] = {$random, $random, $random, $random}; s_gdip6[t] = {$random, $random, $random, $random};
+            tw(14, {t[13:0], 2'd0}, {s_gdip[t], s_gsip[t], s_vip[t], s_vni[t], 7'd0, s_v6[t]}); tw(14, {t[13:0], 2'd1}, {s_rmac[t], s_vmac[t], 32'd0});
+            tw(14, {t[13:0], 2'd2}, s_gsip6[t]); tw(14, {t[13:0], 2'd3}, s_gdip6[t]);
             e_spi[t] = $random; e_salt[t] = $random; e_seq[t] = {$random, $random} & 64'h0000FFFF_FFFFFFFF;
             tw(15, {3'd0, t[7:0], 5'd16}, {e_salt[t], e_spi[t], e_seq[t]});
         end

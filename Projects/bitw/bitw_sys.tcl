@@ -1,7 +1,7 @@
 # Platform Designer system for bitw (bump-in-the-wire): PCIe Gen3 x4 endpoint (1172:ca7a, subsystem 000A, BAR0 256 KB),
 # two 4-channel Native PHYs (phyn = ConnectX-4 Lx lanes at 12.890625 Gb/s, ATX PLL on Y6; phyq = QSFP lanes at
 # 10.3125 Gb/s, ATX PLL on Y5), sensors as qsfp40am. Register map (32-bit registers, 16-byte stride):
-#   0x0000 leds  0x0010 magic  0x0020 uptime  0x0030 scratch  0x0040 sysid (0xCA7A0013)  0x0050 pcie status
+#   0x0000 leds  0x0010 magic  0x0020 uptime  0x0030 scratch  0x0040 sysid (0xCA7A0014)  0x0050 pcie status
 #   0x0060 / 0x0070 punt rate limit side N / Q {[31:16] burst, [15:0] tokens added every 65536 cycles of the side's RX clock; 0 = off}
 #   0x00C0 gateway MAC low 32 bits, 0x00D0 gateway MAC high 16 bits (anycast gateway / router MAC = control VF MAC)
 #   0x00E0 control {[20] ESP engines (AES-256-GCM), [19] mirroring, [18] ARP/ND responder (anycast gateway), [17] forwarding enable (tables), [16] punt/inject enable, [14:12] pcp, [11:0] control VLAN id}
@@ -11,7 +11,7 @@
 #     0 VLAN (index vid)  1/2 MAC way 0/1 (crc32 of key)  3/4 VNI way 0/1  5 VTEP  6 routes {len-8, slot}  7 default route (vrf)  8 next hop
 #     9 IPv6 route low 128 bits (prefix, held)  10 IPv6 route high 32 bits {nh, valid, len, vrf} at {length index, slot} = commit  11 IPv6 default (vrf)
 #     12 flood list (4096 x {[81] last, [80] valid, [79:32] underlay MAC, [31:0] VTEP IP}; fabric TX clock, read by fw_repl)
-#     13 ACL (16 rules x 6 words, index {rule[7:3], word[2:0]}; layout in fwd.v: action mirror/encrypt)  14 mirror sessions (16 x 2 words, index {session[4:1], word[0]}; fabric TX clock, layout in edit.v)
+#     13 ACL (16 rules x 6 words, index {rule[7:3], word[2:0]}; layout in fwd.v: action mirror/encrypt)  14 mirror sessions (16 x 4 words, index {session[5:2], word[1:0]}: IPv4 or IPv6 GRE carrier; fabric TX clock, layout in edit.v)
 #     15 ESP SAs (256 x items, index {sa[12:5], item[4:0]}, written into both fabric clock domains): items 0..14 AES-256 round keys (wire order, byte 0 first),
 #        16 {salt[127:96], spi[95:64], seq[63:0]} (editor: IV/sequence source), 17..20 GHASH H^1..H^4 (GCM bit order), 21 {salt[127:96], spi[95:64], valid[63]} (decryption SA by SPI low bits)
 #   0x01B0 activity word address {[7] 0 = MAC slots {way, index} (words 0..127) / 1 = /32 route slots (words 128..143), /128 slots (144..159)}
@@ -118,7 +118,7 @@ foreach {n dir w rv b} $pios {
     set_instance_parameter_value $n resetValue $rv
 }
 add_instance sysid altera_avalon_sysid_qsys
-set_instance_parameter_value sysid id 3396993043
+set_instance_parameter_value sysid id 3396993044
 add_instance i2c1 altera_avalon_i2c
 set_instance_parameter_value i2c1 FIFO_DEPTH 16
 add_instance i2c altera_avalon_i2c
