@@ -129,7 +129,9 @@ module frame_edit (
     wire         is_v6  = (etype == 16'hDD86);
     wire [319:0] iph_in = H[8*l3_off +: 320];
     wire [7:0]   iplen = is_v6 ? 8'd40 : 8'd20;
-    wire [2:0]   need_words = pop ? 3'd4 : (act <= 4'd5 || act == 4'd11) ? 3'd1 : (act == 4'd6 || act == 4'd9) ? 3'd2 : (act == 4'd10) ? (is_v6 ? 3'd3 : 3'd2) : dcp ? (is_v6 ? 3'd4 : 3'd3) : 3'd2;
+    // words needed before the head is built: the VXLAN source-port entropy reads the encapsulated L4 ports (word 1, or words 2/3
+    // behind a decapsulated frame), so encapsulating actions wait for them (every frame has at least two words)
+    wire [2:0]   need_words = pop ? 3'd4 : (act <= 4'd4) ? 3'd1 : (act == 4'd5) ? 3'd2 : (act == 4'd11) ? (dcp ? 3'd4 : 3'd2) : (act == 4'd6 || act == 4'd9) ? 3'd2 : (act == 4'd10) ? (is_v6 ? 3'd3 : 3'd2) : dcp ? (is_v6 ? 3'd4 : 3'd3) : 3'd2;
     wire [15:0]  pay = in_len - {8'd0, l3_off} - {8'd0, iplen};                       // bytes after the IP header
     wire [1:0]   epad = 2'd0 - (pay[1:0] + 2'd2);                                      // ESP pad so that payload + pad + 2 is a multiple of 4
     wire [15:0]  esp_extra = {14'd0, epad} + 16'd34;                                   // ESP header + IV, trailer, ICV
@@ -170,7 +172,13 @@ module frame_edit (
     // H3 wires
     wire [16:0]  csum2 = csum1_r[15:0] + csum1_r[19:16];
     wire [15:0]  csum  = ~(csum2[15:0] + csum2[16]);
-    wire [15:0]  sport = 16'hC000 | {4'd0, vni[11:0]};
+    // VXLAN source port = 0xC000 | 14-bit fold of the encapsulated frame's IP addresses and L4 ports (RFC 7348: flow entropy
+    // for ECMP and receive-side scaling); registered at H1 from the frame words (l3_off = the encapsulated IP header)
+    reg  [15:0]  sport = 16'hC000;
+    function [15:0] fold16; input [319:0] h; integer i; begin fold16 = 16'd0; for (i = 0; i < 20; i = i + 1) fold16 = fold16 ^ h[16*i +: 16]; end endfunction
+    wire [319:0] ent_v4 = {256'd0, H[8*(l3_off + 8'd20) +: 32], H[8*(l3_off + 8'd12) +: 32]};                       // src, dst, ports
+    wire [319:0] ent_v6 = {H[8*(l3_off + 8'd40) +: 32], 32'd0, H[8*(l3_off + 8'd8) +: 256]};
+    wire [15:0]  ent = fold16(is_v6 ? ent_v6 : ent_v4);
     wire [399:0] vxh = {8'd0, vni[7:0], vni[15:8], vni[23:16], 8'd0, 8'd0, 8'd0, 8'h08,
                         16'd0, udp_len_r[7:0], udp_len_r[15:8], 8'hB5, 8'h12, sport[7:0], sport[15:8],
                         rip[7:0], rip[15:8], rip[23:16], rip[31:24], my_ip[7:0], my_ip[15:8], my_ip[23:16], my_ip[31:24],
@@ -297,6 +305,7 @@ module frame_edit (
             esp_extra_r <= esp_extra; ietype_r <= H[8*62 +: 16]; onh_r <= is_v6 ? iph_in[8*6 +: 8] : iph_in[8*9 +: 8];
             if (act != 4'd11) begin esalt_r <= q_esa[127:96]; espi_r <= q_esa[95:64]; eseq_r <= q_esa[63:0]; end
             enc11_r <= enc11; gsa_r <= s_sa;
+            sport <= 16'hC000 | {2'd0, ent[13:0] ^ {2'd0, ent[15:14], 10'd0}};
         end
         h2 <= h1 && active && !a_ready && !start;
         if (h2 && !start) begin

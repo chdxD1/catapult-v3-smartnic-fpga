@@ -27,6 +27,15 @@ module tb_edit;
     function [15:0] csum_na; input integer at; integer i; reg [31:0] s; begin   // ICMPv6 checksum of the NA at ob[at] = IPv6 header (pseudo header + 32-byte body)
         s = 32 + 58; for (i = 8; i < 72; i = i + 2) s = s + {ob[at+i], ob[at+i+1]}; while (s > 32'hFFFF) s = (s & 32'hFFFF) + (s >> 16); csum_na = ~s[15:0]; end endfunction
     integer nsent = 0, nexp = 0;
+    function [15:0] fold16; input [319:0] h; integer i; begin fold16 = 16'd0; for (i = 0; i < 20; i = i + 1) fold16 = fold16 ^ h[16*i +: 16]; end endfunction
+    function [15:0] sport_of; input integer l3; integer i; reg [319:0] h4, h6; reg [15:0] e; begin   // from fb[] like the editor: v4 src/dst/ports, v6 src/dst/ports
+        h4 = 0; h6 = 0;
+        for (i = 0; i < 4; i = i + 1) begin h4[8*i +: 8] = fb[l3+12+i]; h4[32 + 8*i +: 8] = fb[l3+20+i]; h6[256 + 8*i +: 8] = fb[l3+40+i]; end
+        for (i = 0; i < 32; i = i + 1) h6[8*i +: 8] = fb[l3+8+i];
+        e = fold16((fb[l3] >> 4 == 6) ? h6 : h4);
+        sport_of = 16'hC000 | {2'd0, e[13:0] ^ {2'd0, e[15:14], 10'd0}};
+    end endfunction
+    reg [15:0] exp_sport;
     task put_vxh; input integer at; input integer inner; input [31:0] rip; input [47:0] rmac; input [23:0] vni; integer ipl, udl, i; reg [15:0] ck;
         begin
             ipl = inner + 36; udl = inner + 16;
@@ -37,7 +46,7 @@ module tb_edit;
             for (i = 0; i < 4; i = i + 1) ob[at+26+i] = MYIP[8*(3-i) +: 8];
             for (i = 0; i < 4; i = i + 1) ob[at+30+i] = rip[8*(3-i) +: 8];
             ck = csum16(at+14, 20); ob[at+24] = ck[15:8]; ob[at+25] = ck[7:0];
-            ob[at+34] = 8'hC0 | vni[11:8]; ob[at+35] = vni[7:0]; ob[at+36] = 8'h12; ob[at+37] = 8'hB5; ob[at+38] = udl >> 8; ob[at+39] = udl & 255; ob[at+40] = 0; ob[at+41] = 0;
+            ob[at+34] = exp_sport[15:8]; ob[at+35] = exp_sport[7:0]; ob[at+36] = 8'h12; ob[at+37] = 8'hB5; ob[at+38] = udl >> 8; ob[at+39] = udl & 255; ob[at+40] = 0; ob[at+41] = 0;
             ob[at+42] = 8'h08; ob[at+43] = 0; ob[at+44] = 0; ob[at+45] = 0; ob[at+46] = vni[23:16]; ob[at+47] = vni[15:8]; ob[at+48] = vni[7:0]; ob[at+49] = 0;
         end
     endtask
@@ -64,7 +73,7 @@ module tb_edit;
                 2: begin for (m = 0; m < 12; m = m + 1) ob[m] = fb[m]; ob[12] = 8'h81; ob[13] = 0; ob[14] = (pcp << 5) | (vid >> 8); ob[15] = vid & 255; for (m = k; m < len; m = m + 1) ob[16 + m - k] = fb[m]; olen = 16 + len - k; end
                 3: begin for (m = 0; m < 12; m = m + 1) ob[m] = fb[m]; ob[12] = 8'h81; ob[13] = 0; ob[14] = (pcp << 5) | (vid >> 8); ob[15] = vid & 255; for (m = 12; m < len; m = m + 1) ob[4 + m] = fb[m]; olen = len + 4; end
                 4: begin for (m = 0; m < 12; m = m + 1) ob[m] = fb[m]; for (m = k; m < len; m = m + 1) ob[12 + m - k] = fb[m]; olen = 12 + len - k; end
-                5: begin put_vxh(0, inner, rip, rmac, vni); for (m = 0; m < 12; m = m + 1) ob[50 + m] = fb[m]; for (m = k; m < len; m = m + 1) ob[62 + m - k] = fb[m]; olen = 62 + len - k; end
+                5: begin exp_sport = sport_of(l3); put_vxh(0, inner, rip, rmac, vni); for (m = 0; m < 12; m = m + 1) ob[50 + m] = fb[m]; for (m = k; m < len; m = m + 1) ob[62 + m - k] = fb[m]; olen = 62 + len - k; end
                 6, 9: begin
                     for (m = 0; m < 12; m = m + 1) ob[m] = fb[50 + m]; pos = 12;
                     if (act == 9) begin ob[pos] = 8'h81; ob[pos+1] = 0; ob[pos+2] = (CPCP << 5) | (CVID >> 8); ob[pos+3] = CVID & 255; pos = pos + 4; end
@@ -83,7 +92,7 @@ module tb_edit;
                 7, 8: begin
                     a = (act == 8) ? 50 : 0;
                     pay = len - l3 - ipl; pad = (4 - ((pay + 2) % 4)) % 4; extra = (act == 8 && t_enc) ? pad + 34 : 0;
-                    if (act == 8) put_vxh(0, len - l3 + 14 + extra, rip, rmac, vni);
+                    if (act == 8) begin exp_sport = sport_of(l3); put_vxh(0, len - l3 + 14 + extra, rip, rmac, vni); end
                     for (m = 0; m < 6; m = m + 1) ob[a+m] = dmac[8*(5-m) +: 8];
                     for (m = 0; m < 6; m = m + 1) ob[a+6+m] = RTMAC[8*(5-m) +: 8];
                     pos = a + 12;
@@ -114,7 +123,7 @@ module tb_edit;
                     k = dcp ? 50 : 0; pay = len - k + 4; pad = (4 - ((pay + 2) % 4)) % 4; extra = s_enc[ss] ? pad + 34 : 0;
                     if (s_enc[ss]) begin sa = s_sa[ss]; sq = e_seq[sa]; end
                     inner = len - k + (s_v6[ss] ? 58 : 38) + extra;
-                    put_vxh(0, inner, s_vip[ss], s_vmac[ss], s_vni[ss]);
+                    exp_sport = sport_of(dcp ? 64 : (istag ? 18 : 14)); put_vxh(0, inner, s_vip[ss], s_vmac[ss], s_vni[ss]);
                     for (m = 0; m < 6; m = m + 1) begin ob[50+m] = s_rmac[ss][8*(5-m) +: 8]; ob[56+m] = RTMAC[8*(5-m) +: 8]; end
                     if (!s_v6[ss]) begin
                         ob[62] = 8'h08; ob[63] = 8'h00;
