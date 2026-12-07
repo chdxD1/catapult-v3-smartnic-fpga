@@ -224,11 +224,11 @@ module bitw (
                  .n_punt(cl_punt[s]), .n_inject(cl_inject[s]), .n_flood(cl_flood[s]), .n_l2(fw_l2[s]), .n_l3(fw_l3[s]), .n_drop(fw_drop[s]), .n_dcp(fw_dcp[s]), .n_miss(fw_miss[s]),
                  .n_resp(fw_resp[s]), .n_rlim(fw_rlim[s]), .dbg(fw_dbg[s]));
         if (s == 0) begin : hp
-            fw_fifo fh (.wclk(rxclk[0][0]), .wclr(lctl[0][17]), .iv(cv && en_h), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(desc_h),
+            fw_fifo fh (.wclk(rxclk[0][0]), .wclr(lctl[0][17]), .arst(!aligned[0] || xcvr_reset[0]), .iv(cv && en_h), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(desc_h),
                         .n_in(h_in), .n_drop(h_drop), .n_level(h_lvl),
                         .rclk(txclk[0][0]), .rclr(lctl[0][17]), .ov(hov), .osop(hosop), .oeop(hoeop), .oerr(hoerr), .olb(holb), .od(hod), .odesc(hodesc), .ordy(hordy), .n_out(h_out), .dbg());
         end
-        fw_fifo ff (.wclk(rxclk[s][0]), .wclr(lctl[s][17]), .iv(cv && en_x), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(desc_x),
+        fw_fifo ff (.wclk(rxclk[s][0]), .wclr(lctl[s][17]), .arst(!aligned[s] || xcvr_reset[s]), .iv(cv && en_x), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(desc_x),
                     .n_in(f_in[s]), .n_drop(f_drop[s]), .n_level(f_lvl[s]),
                     .rclk(txclk[1 - s][0]), .rclr(lctl[1 - s][17]), .ov(ov[1 - s]), .osop(osop[1 - s]), .oeop(oeop[1 - s]), .oerr(oerr[1 - s]), .olb(olb[1 - s]), .od(od[1 - s]), .odesc(odesc[1 - s]),
                     .ordy(ordy[1 - s]), .n_out(f_out[s]), .dbg(ff_dbg[s]));

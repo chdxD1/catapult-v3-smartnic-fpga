@@ -184,8 +184,11 @@ endmodule
 
 // ---------------------------------------------------------------------------------------------------------------
 // Dual-clock frame-word FIFO, whole frames only (a frame starting with < 512 free words is dropped), tokens per frame.
+// arst (write-clock domain, e.g. "lanes not aligned"): both FIFOs are cleared while it is high - the write clock is the
+// transceiver's recovered clock and the pointers are not trustworthy before lock - and a frame the read side was in the
+// middle of is terminated with one eop word flagged err, so the editor and MAC behind it finish instead of waiting forever.
 module fw_fifo (
-    input  wire         wclk, wclr,
+    input  wire         wclk, wclr, arst,
     input  wire         iv, isop, ieop, ierr,
     input  wire [5:0]   ilb,
     input  wire [255:0] id,
@@ -210,8 +213,12 @@ module fw_fifo (
     reg  [2:0]  sync_wclr = 3'd0, sync_rclr = 3'd0;
     reg         room = 1'b0;                        // registered (one word of margin): the used-count compare is off the write path
     always @(posedge wclk) room <= (wused < 13'd7679);
-    wire        start_drop = iv && isop && (!room || wfull || tfull);
-    wire        wr = iv && !(isop ? (!room || wfull || tfull) : drop);
+    reg  [1:0]  arst_rs = 2'b11;                    // arst seen from the read clock
+    always @(posedge rclk) arst_rs <= {arst_rs[0], arst};
+    wire        arst_r = arst_rs[1];
+    wire        aclr = arst || arst_r;              // asserted at once, released only when both domains have seen it low
+    wire        start_drop = iv && isop && (!room || wfull || tfull || arst);
+    wire        wr = iv && !arst && !(isop ? (!room || wfull || tfull) : drop);
     always @(posedge wclk) begin
         sync_wclr <= {sync_wclr[1:0], wclr};
         if (iv && isop) drop <= start_drop;
@@ -222,26 +229,28 @@ module fw_fifo (
     dcfifo #(.lpm_width(265), .lpm_numwords(8192), .lpm_widthu(13), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
              .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
     dfifo (.data({ierr, isop, ieop, ilb, id}), .wrreq(wr), .wrclk(wclk), .rdreq(ordy && ov), .rdclk(rclk), .q(rq), .rdempty(rempty), .wrfull(wfull),
-           .wrusedw(wused), .aclr(1'b0), .eccstatus(), .rdfull(), .rdusedw(), .wrempty());
+           .wrusedw(wused), .aclr(aclr), .eccstatus(), .rdfull(), .rdusedw(), .wrempty());
     wire [198:0] tq;
     wire         inframe_pop = ordy && ov && oeop;
     dcfifo #(.lpm_width(199), .lpm_numwords(1024), .lpm_widthu(10), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
              .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
     tfifo (.data(idesc), .wrreq(wr && ieop), .wrclk(wclk), .rdreq(inframe_pop), .rdclk(rclk), .q(tq), .rdempty(tempty), .wrfull(tfull),
-           .aclr(1'b0), .eccstatus(), .rdfull(), .rdusedw(), .wrempty(), .wrusedw());
+           .aclr(aclr), .eccstatus(), .rdfull(), .rdusedw(), .wrempty(), .wrusedw());
     assign n_in = nin; assign n_drop = ndrop; assign n_level = {19'd0, wused};
     reg  [2:0] tok_wait = 3'd4;                   // cycles to wait after a token becomes the head before starting its frame
-    reg        inframe = 1'b0;
+    reg        inframe = 1'b0, flush = 1'b0;      // flush: terminate the frame being read when the FIFO is cleared under it
     always @(posedge rclk) begin
         sync_rclr <= {sync_rclr[1:0], rclr};
-        if (tempty || inframe_pop) tok_wait <= 3'd4;
+        if (tempty || inframe_pop || arst_r) tok_wait <= 3'd4;
         else if (tok_wait != 3'd0) tok_wait <= tok_wait - 3'd1;
         if (ordy && ov) inframe <= !oeop;
+        if (arst_r && inframe && !flush) flush <= 1'b1;
+        if (flush && ordy) flush <= 1'b0;
         if (inframe_pop) nout <= nout + 32'd1;
         if (sync_rclr[1] ^ sync_rclr[2]) nout <= 32'd0;
     end
-    assign ov = !rempty && !tempty && (inframe || tok_wait == 3'd0);
-    assign {oerr, osop, oeop, olb, od} = rq;
+    assign ov = flush || (!arst_r && !rempty && !tempty && (inframe || tok_wait == 3'd0));
+    assign {oerr, osop, oeop, olb, od} = flush ? {1'b1, 1'b0, 1'b1, 6'd32, 256'd0} : rq;
     assign odesc = tq;
     assign n_out = nout;
     assign dbg = {wused, 3'd0, wfull, tfull, rempty, tempty, 4'd0, 4'd0, inframe, tok_wait};

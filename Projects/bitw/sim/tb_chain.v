@@ -19,9 +19,9 @@ module tb_chain;
         .n_punt(cn[0]), .n_inject(cn[1]), .n_flood(cn[2]), .n_l2(cn[3]), .n_l3(cn[4]), .n_drop(cn[5]), .n_dcp(cn[6]), .n_miss(cn[7]), .n_resp(), .n_rlim(), .dbg(cn[8]));
     wire xv, xsop, xeop, xerr, xrdy; wire [5:0] xlb; wire [255:0] xd; wire [198:0] xdesc; wire [31:0] x_in, x_drop, x_lvl, x_out;
     wire hv, hsop, heop, herr, hrdy; wire [5:0] hlb; wire [255:0] hd; wire [198:0] hdesc; wire [31:0] h_in, h_drop, h_lvl, h_out;
-    fw_fifo fx (.wclk(clk_a), .wclr(1'b0), .iv(cv && en_x), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(dx), .n_in(x_in), .n_drop(x_drop), .n_level(x_lvl),
+    fw_fifo fx (.wclk(clk_a), .wclr(1'b0), .arst(1'b0), .iv(cv && en_x), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(dx), .n_in(x_in), .n_drop(x_drop), .n_level(x_lvl),
                 .rclk(clk_b), .rclr(1'b0), .ov(xv), .osop(xsop), .oeop(xeop), .oerr(xerr), .olb(xlb), .od(xd), .odesc(xdesc), .ordy(xrdy), .n_out(x_out), .dbg());
-    fw_fifo fh (.wclk(clk_a), .wclr(1'b0), .iv(cv && en_h), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(dh), .n_in(h_in), .n_drop(h_drop), .n_level(h_lvl),
+    fw_fifo fh (.wclk(clk_a), .wclr(1'b0), .arst(1'b0), .iv(cv && en_h), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(dh), .n_in(h_in), .n_drop(h_drop), .n_level(h_lvl),
                 .rclk(clk_b), .rclr(1'b0), .ov(hv), .osop(hsop), .oeop(heop), .oerr(herr), .olb(hlb), .od(hd), .odesc(hdesc), .ordy(hrdy), .n_out(h_out), .dbg());
     // BUM replicator between the x FIFO and the arbiter (in hardware it sits in front of the fabric-side editor; here it shares the editor)
     reg twb_we = 0; reg [3:0] twb_sel = 0; reg [15:0] twb_addr = 0; reg [127:0] twb_data = 0;

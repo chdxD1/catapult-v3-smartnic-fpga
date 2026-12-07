@@ -12,6 +12,6 @@ module dcfifo #(parameter lpm_width = 8, lpm_numwords = 16, lpm_widthu = 4, lpm_
     assign rdusedw = cnt[lpm_widthu-1:0]; assign wrusedw = cnt[lpm_widthu-1:0];
     assign q = mem[rp % lpm_numwords];
     assign eccstatus = 2'b00;
-    always @(posedge wrclk) if (wrreq && !wrfull) begin mem[wp % lpm_numwords] <= data; wp <= wp + 1; end
-    always @(posedge rdclk) if (rdreq && !rdempty) rp <= rp + 1;
+    always @(posedge wrclk or posedge aclr) if (aclr) wp <= 0; else if (wrreq && !wrfull) begin mem[wp % lpm_numwords] <= data; wp <= wp + 1; end
+    always @(posedge rdclk or posedge aclr) if (aclr) rp <= 0; else if (rdreq && !rdempty) rp <= rp + 1;
 endmodule

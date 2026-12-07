@@ -56,7 +56,7 @@ module tb_mac;
                 .n_frames(rxa_nf), .n_crc_err(rxa_ncrc), .n_ctrl(rxa_nctrl), .n_short(rxa_nshort), .pz_valid(), .pz_quanta());
     // ---------------- FIFO A -> B ----------------
     wire fb_v, fb_sop, fb_eop, fb_err, fb_rdy; wire [5:0] fb_lb; wire [255:0] fb_d; wire [31:0] ff_in, ff_drop, ff_lvl, ff_out;
-    fw_fifo ff (.wclk(clk_a), .wclr(1'b0), .iv(fa_v), .isop(fa_sop), .ieop(fa_eop), .ierr(fa_err), .ilb(fa_lb), .id(fa_d), .n_in(ff_in), .n_drop(ff_drop), .n_level(ff_lvl),
+    fw_fifo ff (.wclk(clk_a), .wclr(1'b0), .arst(1'b0), .iv(fa_v), .isop(fa_sop), .ieop(fa_eop), .ierr(fa_err), .ilb(fa_lb), .id(fa_d), .n_in(ff_in), .n_drop(ff_drop), .n_level(ff_lvl),
                 .rclk(clk_b), .rclr(1'b0), .ov(fb_v), .osop(fb_sop), .oeop(fb_eop), .oerr(fb_err), .olb(fb_lb), .od(fb_d), .ordy(fb_rdy), .n_out(ff_out), .dbg());
     // ---------------- link B (with a PAUSE injected every so often) ----------------
     reg pz = 0; integer pzc = 0;

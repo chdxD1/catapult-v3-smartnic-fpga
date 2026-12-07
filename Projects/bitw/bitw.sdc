@@ -18,3 +18,9 @@ set_false_path -from [get_registers {por_cnt[19]}]
 # received-PAUSE quanta cross from a lane's rx clock to the same channel's tx clock behind a toggle synchroniser;
 # both clocks sit in one clock group (same channel), so cut the data path explicitly
 set_false_path -from [get_registers {*rxpz_hold*}]
+# fw_fifo: the aligned flag of the writing side (rx clock) goes through a 2-flop synchronizer in the read clock domain
+set_false_path -to [get_registers {*fw_fifo:*|arst_rs[0]}]
+# the FIFO clear (aligned of the writing side, or its read-clock copy) is asynchronous by design: it is asserted at once and
+# released when both pointers are zero and no request can occur for many cycles (frames only come after alignment)
+set_false_path -from [get_registers {*pcs_rx_align:*|aligned}] -to [get_registers {*fw_fifo:*}]
+set_false_path -from [get_registers {*fw_fifo:*|arst_rs[1]}]
