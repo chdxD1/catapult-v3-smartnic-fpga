@@ -158,8 +158,8 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     // ---------------- GHASH block FIFO: 128 entries, up to 4 writes and 4 reads per cycle ----------------
     // block FIFO: 4 banks of 32 x {last, block}; the k-th block written in a cycle goes to bank (gw + k) mod 4, the j-th block read
     // comes from bank (gr + j) mod 4, so every bank has one write and one read port (RAM, not registers)
-    reg  [7:0]   gw = 0, gr = 0, gw_d = 0;
-    wire [7:0]   gcnt = gw_d - gr;                                                       // entries whose RAM data can be read (written before last cycle)
+    reg  [7:0]   gw = 0, gr = 0, gw_d = 0, gw_d2 = 0;
+    wire [7:0]   gcnt = gw_d2 - gr;                                                      // entries whose registered RAM data is current (written two cycles ago)
     assign gfull = ((gw - gr) > 8'd100);
     wire [128:0] gq [0:3];                                                               // bank read data for the entry gr + j
     wire [128:0] gqb [0:3];                                                              // per bank
@@ -174,14 +174,18 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
         wire [1:0] rslot = gk[1:0] - gr[1:0];                                            // bank b holds read entry j = (b - gr) & 3
         assign gra[gk] = (gr + {6'd0, rslot}) >> 2;
         sdp_ram #(129, 5) r (.clk(clk), .we(gwe[gk]), .waddr(gwa[gk]), .wdata(gwd[gk]), .raddr(gra[gk]), .q(gqb[gk]));
-        assign gq[gk] = gqb[(gr[1:0] + gk[1:0]) & 2'd3];                                  // entry gr + j is in bank (gr + j) & 3
+        wire [128:0] gqm = gqb[(gr[1:0] + gk[1:0]) & 2'd3];                               // entry gr + j is in bank (gr + j) & 3
+        reg  [128:0] gqr = 129'd0;                                                        // registered: the RAM output must not feed the multiplier directly
+        always @(posedge clk) gqr <= gqm;
+        assign gq[gk] = gqr;
     end endgenerate
     // ---------------- F: GHASH, groups of up to 4 blocks every other cycle (next group issued in the result cycle) ----------------
     reg          g_phase = 0, g_last = 0; reg [127:0] Y = 0;
     wire [127:0] hv [1:4];
     assign hv[1] = fi_h1[fi_r[2:0]]; assign hv[2] = fi_h2[fi_r[2:0]]; assign hv[3] = fi_h3[fi_r[2:0]]; assign hv[4] = fi_h4[fi_r[2:0]];
     wire         g_busy = (fi_r != pf_r);                           // a frame whose key powers are in place
-    reg        gr_ok = 1'b0;                                                             // RAM data for entries gr..gr+3 is current (read pointer unchanged last cycle)
+    reg  [1:0] gr_wait = 2'd0;                                                           // cycles until the registered RAM data for gr..gr+3 is current after an issue
+    wire       gr_ok = (gr_wait == 2'd0);
     wire h_last0 = gq[0][128], h_last1 = gq[1][128], h_last2 = gq[2][128], h_last3 = gq[3][128];
     wire [2:0] m_sel = !gr_ok ? 3'd0 : (gcnt >= 1 && h_last0) ? 3'd1 : (gcnt >= 2 && h_last1) ? 3'd2 : (gcnt >= 3 && h_last2) ? 3'd3 : (gcnt >= 4) ? 3'd4 : 3'd0;
     wire       mv0, mv1, mv2, mv3; wire [127:0] mp0, mp1, mp2, mp3;
@@ -189,16 +193,16 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire       issue = g_busy && (m_sel != 3'd0) && (!g_phase || (mv0 && !g_last));
     wire [127:0] x0 = (mv0 ? Ynew : Y) ^ gq[0][127:0], x1 = gq[1][127:0], x2 = gq[2][127:0], x3 = gq[3][127:0];
     wire [127:0] hp0 = hv[m_sel], hp1 = (m_sel >= 2) ? hv[m_sel - 1] : 128'd0, hp2 = (m_sel >= 3) ? hv[m_sel - 2] : 128'd0, hp3 = hv[1];
-    gfmul2 u0 (.clk(clk), .iv(issue), .a(x0), .b(hp0), .ov(mv0), .p(mp0));
-    gfmul2 u1 (.clk(clk), .iv(issue && m_sel >= 2), .a(x1), .b(hp1), .ov(mv1), .p(mp1));
-    gfmul2 u2 (.clk(clk), .iv(issue && m_sel >= 3), .a(x2), .b(hp2), .ov(mv2), .p(mp2));
-    gfmul2 u3 (.clk(clk), .iv(issue && m_sel == 4), .a(x3), .b(hp3), .ov(mv3), .p(mp3));
+    gfmul3 u0 (.clk(clk), .iv(issue), .a(x0), .b(hp0), .ov(mv0), .p(mp0));
+    gfmul3 u1 (.clk(clk), .iv(issue && m_sel >= 2), .a(x1), .b(hp1), .ov(mv1), .p(mp1));
+    gfmul3 u2 (.clk(clk), .iv(issue && m_sel >= 3), .a(x2), .b(hp2), .ov(mv2), .p(mp2));
+    gfmul3 u3 (.clk(clk), .iv(issue && m_sel == 4), .a(x3), .b(hp3), .ov(mv3), .p(mp3));
     reg  [127:0] tg [0:7]; reg [3:0] tg_w = 0, tg_r = 0;                                  // tag FIFO (per frame, in order)
     initial for (fk = 0; fk < 8; fk = fk + 1) tg[fk] = 0;
     reg  [31:0]  c_fr = 0, c_esp = 0, c_stall = 0;
     always @(posedge clk) begin
-        gw <= gw + {5'd0, nblk}; gw_d <= gw;
-        gr_ok <= !issue;                                                                 // after an issue the RAM addresses change: one cycle until q is current
+        gw <= gw + {5'd0, nblk}; gw_d <= gw; gw_d2 <= gw_d;
+        gr_wait <= issue ? 2'd2 : (gr_wait != 2'd0 ? gr_wait - 2'd1 : 2'd0);               // new address -> q next cycle -> register the cycle after
         if (e_v && e_j0) begin fi_ej0[fi_w[2:0]] <= bswap(ks0); fi_sa[fi_w[2:0]] <= e_sa; fi_w <= fi_w + 4'd1; end
         // prefetch the key powers of the next frame-info entry (3 cycles per frame, frames are longer)
         case (pf_st)
@@ -238,20 +242,23 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
         else if (en && g_v && g_icv0 && !(g_ofs > 5'd16)) tg_r <= tg_r + 4'd1;
         if (en && g_v && g_sop) begin c_fr <= c_fr + 32'd1; if (g_esp) c_esp <= c_esp + 32'd1; end
     end
+    // ---------------- R: registered copy of the G stage (the tag mux and the byte shifter must not share a cycle) ----------------
+    reg          rg_v = 0, rg_sop = 0, rg_ovalid = 0, rg_olast = 0, rg_lastsw = 0, rg_err = 0; reg [5:0] rg_olb = 0; reg [3:0] rg_s = 0; reg [255:0] rg_word = 0;
+    always @(posedge clk) if (en) begin rg_v <= g_v; rg_sop <= g_sop; rg_ovalid <= g_ovalid; rg_olast <= g_olast; rg_lastsw <= g_lastsw; rg_err <= g_err; rg_olb <= g_olb; rg_s <= g_s; rg_word <= g_word; end
     // ---------------- H: shift back by s (output word w = shifted words w, w+1), output FIFO ----------------
     reg          h_hv = 0, h_hsop = 0, h_holast = 0, h_herr = 0; reg [5:0] h_holb = 0; reg [3:0] h_hs = 0; reg [255:0] h_hold = 0;
-    wire [511:0] h_win  = {g_word, h_hold};
+    wire [511:0] h_win  = {rg_word, h_hold};
     wire [255:0] h_out  = h_win >> (8 * h_hs);                                            // held word with the arriving one as successor
-    wire [511:0] h_win2 = {256'd0, g_word};
-    wire [255:0] h_out2 = h_win2 >> (8 * g_s);                                            // arriving last word (no successor)
-    wire         emit_hold = en && g_v && h_hv;
-    wire         emit_new  = en && g_v && g_lastsw && g_ovalid;
+    wire [511:0] h_win2 = {256'd0, rg_word};
+    wire [255:0] h_out2 = h_win2 >> (8 * rg_s);                                            // arriving last word (no successor)
+    wire         emit_hold = en && rg_v && h_hv;
+    wire         emit_new  = en && rg_v && rg_lastsw && rg_ovalid;
     // output FIFO: 64 x 265 as two RAM banks by address parity (the two words written in one cycle differ in parity); the read
     // side keeps the head in a register (RAM latency hidden by reading the entry behind the head every cycle)
     reg  [6:0]   of_w = 0, of_r = 0;
     wire [6:0]   of_cnt = of_w - of_r;
     assign afull = (of_cnt > 7'd48);
-    wire [264:0] w_hold = {h_herr, h_hsop, h_holast, h_holb, h_out}, w_new = {g_err, g_sop, g_olast, g_olb, h_out2};
+    wire [264:0] w_hold = {h_herr, h_hsop, h_holast, h_holb, h_out}, w_new = {rg_err, rg_sop, rg_olast, rg_olb, h_out2};
     wire [6:0]   a_new = of_w + {6'd0, emit_hold};
     wire         we0 = (emit_hold && !of_w[0]) || (emit_new && !a_new[0]), we1 = (emit_hold && of_w[0]) || (emit_new && a_new[0]);
     wire [264:0] wd0 = (emit_hold && !of_w[0]) ? w_hold : w_new, wd1 = (emit_hold && of_w[0]) ? w_hold : w_new;
@@ -264,7 +271,7 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire [6:0]   of_cnt_rd = of_wd - of_r;
     always @(posedge clk) begin
         of_w <= of_w + {6'd0, emit_hold} + {6'd0, emit_new}; of_wd <= of_w;
-        if (en && g_v) begin h_hv <= g_ovalid && !g_lastsw; h_hold <= g_word; h_hsop <= g_sop; h_holast <= g_olast; h_holb <= g_olb; h_hs <= g_s; h_herr <= g_err; end
+        if (en && rg_v) begin h_hv <= rg_ovalid && !rg_lastsw; h_hold <= rg_word; h_hsop <= rg_sop; h_holast <= rg_olast; h_holb <= rg_olb; h_hs <= rg_s; h_herr <= rg_err; end
         if (ov && ordy) of_r <= of_r + 7'd1;
     end
     // head: the RAM is addressed with of_r (bank of_r[0]) and of_rn; both are valid one cycle after the pointer settles, so
@@ -512,8 +519,8 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     initial for (fk = 0; fk < 8; fk = fk + 1) begin fi_ej0[fk] = 0; fi_sa[fk] = 0; fi_h1[fk] = 0; fi_h2[fk] = 0; fi_h3[fk] = 0; fi_h4[fk] = 0; end
     // block FIFO: 4 banks of 32 x {last, block}; the k-th block written in a cycle goes to bank (gw + k) mod 4, the j-th block read
     // comes from bank (gr + j) mod 4, so every bank has one write and one read port (RAM, not registers)
-    reg  [7:0]   gw = 0, gr = 0, gw_d = 0;
-    wire [7:0]   gcnt = gw_d - gr;                                                       // entries whose RAM data can be read (written before last cycle)
+    reg  [7:0]   gw = 0, gr = 0, gw_d = 0, gw_d2 = 0;
+    wire [7:0]   gcnt = gw_d2 - gr;                                                      // entries whose registered RAM data is current (written two cycles ago)
     assign gfull = ((gw - gr) > 8'd100);
     wire [128:0] gq [0:3];                                                               // bank read data for the entry gr + j
     wire [128:0] gqb [0:3];                                                              // per bank
@@ -528,13 +535,17 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
         wire [1:0] rslot = gk[1:0] - gr[1:0];                                            // bank b holds read entry j = (b - gr) & 3
         assign gra[gk] = (gr + {6'd0, rslot}) >> 2;
         sdp_ram #(129, 5) r (.clk(clk), .we(gwe[gk]), .waddr(gwa[gk]), .wdata(gwd[gk]), .raddr(gra[gk]), .q(gqb[gk]));
-        assign gq[gk] = gqb[(gr[1:0] + gk[1:0]) & 2'd3];                                  // entry gr + j is in bank (gr + j) & 3
+        wire [128:0] gqm = gqb[(gr[1:0] + gk[1:0]) & 2'd3];                               // entry gr + j is in bank (gr + j) & 3
+        reg  [128:0] gqr = 129'd0;                                                        // registered: the RAM output must not feed the multiplier directly
+        always @(posedge clk) gqr <= gqm;
+        assign gq[gk] = gqr;
     end endgenerate
     reg          g_phase = 0, g_last = 0; reg [127:0] Y = 0;
     wire [127:0] hv [1:4];
     assign hv[1] = fi_h1[fi_r[2:0]]; assign hv[2] = fi_h2[fi_r[2:0]]; assign hv[3] = fi_h3[fi_r[2:0]]; assign hv[4] = fi_h4[fi_r[2:0]];
     wire         g_busy = (fi_r != pf_r);                           // a frame whose key powers are in place
-    reg        gr_ok = 1'b0;                                                             // RAM data for entries gr..gr+3 is current (read pointer unchanged last cycle)
+    reg  [1:0] gr_wait = 2'd0;                                                           // cycles until the registered RAM data for gr..gr+3 is current after an issue
+    wire       gr_ok = (gr_wait == 2'd0);
     wire h_last0 = gq[0][128], h_last1 = gq[1][128], h_last2 = gq[2][128], h_last3 = gq[3][128];
     wire [2:0] m_sel = !gr_ok ? 3'd0 : (gcnt >= 1 && h_last0) ? 3'd1 : (gcnt >= 2 && h_last1) ? 3'd2 : (gcnt >= 3 && h_last2) ? 3'd3 : (gcnt >= 4) ? 3'd4 : 3'd0;
     wire       mv0, mv1, mv2, mv3; wire [127:0] mp0, mp1, mp2, mp3;
@@ -542,17 +553,17 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire       issue = g_busy && (m_sel != 3'd0) && (!g_phase || (mv0 && !g_last));
     wire [127:0] x0 = (mv0 ? Ynew : Y) ^ gq[0][127:0], x1 = gq[1][127:0], x2 = gq[2][127:0], x3 = gq[3][127:0];
     wire [127:0] hp0 = hv[m_sel], hp1 = (m_sel >= 2) ? hv[m_sel - 1] : 128'd0, hp2 = (m_sel >= 3) ? hv[m_sel - 2] : 128'd0, hp3 = hv[1];
-    gfmul2 u0 (.clk(clk), .iv(issue), .a(x0), .b(hp0), .ov(mv0), .p(mp0));
-    gfmul2 u1 (.clk(clk), .iv(issue && m_sel >= 2), .a(x1), .b(hp1), .ov(mv1), .p(mp1));
-    gfmul2 u2 (.clk(clk), .iv(issue && m_sel >= 3), .a(x2), .b(hp2), .ov(mv2), .p(mp2));
-    gfmul2 u3 (.clk(clk), .iv(issue && m_sel == 4), .a(x3), .b(hp3), .ov(mv3), .p(mp3));
+    gfmul3 u0 (.clk(clk), .iv(issue), .a(x0), .b(hp0), .ov(mv0), .p(mp0));
+    gfmul3 u1 (.clk(clk), .iv(issue && m_sel >= 2), .a(x1), .b(hp1), .ov(mv1), .p(mp1));
+    gfmul3 u2 (.clk(clk), .iv(issue && m_sel >= 3), .a(x2), .b(hp2), .ov(mv2), .p(mp2));
+    gfmul3 u3 (.clk(clk), .iv(issue && m_sel == 4), .a(x3), .b(hp3), .ov(mv3), .p(mp3));
     reg  [127:0] tg [0:7]; reg [3:0] tg_w = 0, tg_r = 0;
     initial for (fk = 0; fk < 8; fk = fk + 1) tg[fk] = 0;
     reg  [31:0]  c_fr = 0, c_esp = 0, c_bad = 0, c_stall = 0;
     wire e_esp = e_ctl[CTW-49];
     always @(posedge clk) begin
-        gw <= gw + {5'd0, nblk}; gw_d <= gw;
-        gr_ok <= !issue;                                                                 // after an issue the RAM addresses change: one cycle until q is current
+        gw <= gw + {5'd0, nblk}; gw_d <= gw; gw_d2 <= gw_d;
+        gr_wait <= issue ? 2'd2 : (gr_wait != 2'd0 ? gr_wait - 2'd1 : 2'd0);               // new address -> q next cycle -> register the cycle after
         if (e_v && e_j0) begin fi_ej0[fi_w[2:0]] <= bswap(ks0); fi_sa[fi_w[2:0]] <= e_sa; fi_w <= fi_w + 4'd1; end
         if (e_v) begin
             if (e_icv0 || e_icv1) fr_icv <= icv_acc;
@@ -590,23 +601,26 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
         if (en && g_fin) begin tg_r <= tg_r + 4'd1; fx_r <= fx_r + 4'd1; if (!icv_good) c_bad <= c_bad + 32'd1; end
         if (en && g_v && g_sop) begin c_fr <= c_fr + 32'd1; if (g_esp) c_esp <= c_esp + 32'd1; end
     end
-    // ---------------- H: shift back, output FIFO (with the sideband on the eop word) ----------------
-    reg          h_hv = 0, h_hsop = 0, h_holast = 0, h_herr = 0; reg [5:0] h_holb = 0; reg [3:0] h_hs = 0; reg [255:0] h_hold = 0;
-    wire [511:0] h_win  = {g_in, h_hold};
-    wire [255:0] h_out  = h_win >> (8 * h_hs);
-    wire [511:0] h_win2 = {256'd0, g_in};
-    wire [255:0] h_out2 = h_win2 >> (8 * g_s);
-    wire         emit_hold = en && g_v && h_hv;
-    wire         emit_new  = en && g_v && g_lastsw && g_ovalid_r;
-    // the verdict belongs to the frame whose last shifted word is passing: it reaches the eop entry (held or new) in this cycle
     wire         bad = g_fin && !icv_good;
     wire [SAW+11:0] sb = {g_esp && g_lastsw, g_esp && !bad, fx_nh[fx_r[2:0]], fx_pad[fx_r[2:0]], g_sa};
+    // ---------------- R: registered copy of the G stage (tag verdict and sideband included; the heads advance at G) ----------------
+    reg          rg_v = 0, rg_sop = 0, rg_ovalid = 0, rg_olast = 0, rg_lastsw = 0, rg_err = 0, rg_bad = 0; reg [5:0] rg_olb = 0; reg [3:0] rg_s = 0; reg [255:0] rg_in = 0; reg [SAW+11:0] rg_sb = 0;
+    always @(posedge clk) if (en) begin rg_v <= g_v; rg_sop <= g_sop; rg_ovalid <= g_ovalid_r; rg_olast <= g_olast; rg_lastsw <= g_lastsw; rg_err <= g_err; rg_olb <= g_olb; rg_s <= g_s; rg_in <= g_in; rg_bad <= bad; rg_sb <= sb; end
+    // ---------------- H: shift back, output FIFO (with the sideband on the eop word) ----------------
+    reg          h_hv = 0, h_hsop = 0, h_holast = 0, h_herr = 0; reg [5:0] h_holb = 0; reg [3:0] h_hs = 0; reg [255:0] h_hold = 0;
+    wire [511:0] h_win  = {rg_in, h_hold};
+    wire [255:0] h_out  = h_win >> (8 * h_hs);
+    wire [511:0] h_win2 = {256'd0, rg_in};
+    wire [255:0] h_out2 = h_win2 >> (8 * rg_s);
+    wire         emit_hold = en && rg_v && h_hv;
+    wire         emit_new  = en && rg_v && rg_lastsw && rg_ovalid;
+    // the verdict belongs to the frame whose last shifted word is passing: it reaches the eop entry (held or new) in this cycle
     localparam OW = 265 + SAW + 12;
     reg  [6:0]   of_w = 0, of_r = 0;
     wire [6:0]   of_cnt = of_w - of_r;
     assign afull = (of_cnt > 7'd48);
-    wire [OW-1:0] w_hold = {(h_holast && g_lastsw) ? sb : {(SAW+12){1'b0}}, h_herr || (h_holast && g_lastsw && bad), h_hsop, h_holast, h_holb, h_out};
-    wire [OW-1:0] w_new  = {sb, g_err || bad, g_sop, g_olast, g_olb, h_out2};
+    wire [OW-1:0] w_hold = {(h_holast && rg_lastsw) ? rg_sb : {(SAW+12){1'b0}}, h_herr || (h_holast && rg_lastsw && rg_bad), h_hsop, h_holast, h_holb, h_out};
+    wire [OW-1:0] w_new  = {rg_sb, rg_err || rg_bad, rg_sop, rg_olast, rg_olb, h_out2};
     wire [6:0]   a_new = of_w + {6'd0, emit_hold};
     wire         we0 = (emit_hold && !of_w[0]) || (emit_new && !a_new[0]), we1 = (emit_hold && of_w[0]) || (emit_new && a_new[0]);
     wire [OW-1:0] wd0 = (emit_hold && !of_w[0]) ? w_hold : w_new, wd1 = (emit_hold && of_w[0]) ? w_hold : w_new;
@@ -619,7 +633,7 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire [6:0]   of_cnt_rd = of_wd - of_r;
     always @(posedge clk) begin
         of_w <= of_w + {6'd0, emit_hold} + {6'd0, emit_new}; of_wd <= of_w;
-        if (en && g_v) begin h_hv <= g_ovalid_r && !g_lastsw; h_hold <= g_in; h_hsop <= g_sop; h_holast <= g_olast; h_holb <= g_olb; h_hs <= g_s; h_herr <= g_err; end
+        if (en && rg_v) begin h_hv <= rg_ovalid && !rg_lastsw; h_hold <= rg_in; h_hsop <= rg_sop; h_holast <= rg_olast; h_holb <= rg_olb; h_hs <= rg_s; h_herr <= rg_err; end
         if (ov && ordy) of_r <= of_r + 7'd1;
     end
     assign ov = (of_cnt_rd != 7'd0);                                                      // head and head+1 are always addressed: no bubble after a pop

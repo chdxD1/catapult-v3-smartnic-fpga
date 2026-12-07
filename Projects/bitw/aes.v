@@ -48,10 +48,10 @@ module aes256_pipe #(parameter SAW = 8) (
     end
 endmodule
 
-// GF(2^128) multiply of GCM (the specification's bit order: bit 127 of the 128-bit number is the x^0 coefficient), two
-// pipeline stages: carry-less product by two-level Karatsuba (nine 32x32 partial products instead of sixteen), then the
-// reduction by x^128 + x^7 + x^2 + x + 1.
-module gfmul2 (
+// GF(2^128) multiply of GCM (the specification's bit order: bit 127 of the 128-bit number is the x^0 coefficient), three
+// pipeline stages: the nine 32x32 carry-less partial products of a two-level Karatsuba (registered), their recombination
+// to the 255-bit product (registered), the reduction by x^128 + x^7 + x^2 + x + 1.
+module gfmul3 (
     input  wire         clk,
     input  wire         iv,
     input  wire [127:0] a, b,
@@ -60,21 +60,29 @@ module gfmul2 (
 );
     function [127:0] rev; input [127:0] x; integer i; begin for (i = 0; i < 128; i = i + 1) rev[i] = x[127-i]; end endfunction
     function [62:0] clm32; input [31:0] x, y; integer i; begin clm32 = 63'd0; for (i = 0; i < 32; i = i + 1) if (y[i]) clm32 = clm32 ^ ({31'd0, x} << i); end endfunction
-    function [126:0] clm64; input [63:0] x, y; reg [62:0] z0, z1, zm; begin   // one Karatsuba level over 32-bit halves
-        z0 = clm32(x[31:0], y[31:0]); z1 = clm32(x[63:32], y[63:32]); zm = clm32(x[31:0] ^ x[63:32], y[31:0] ^ y[63:32]);
-        clm64 = {64'd0, z0} ^ ({64'd0, z1} << 64) ^ ({64'd0, zm ^ z0 ^ z1} << 32);
-    end endfunction
-    function [254:0] clm128; input [127:0] x, y; reg [126:0] z0, z1, zm; begin   // second level over 64-bit halves
-        z0 = clm64(x[63:0], y[63:0]); z1 = clm64(x[127:64], y[127:64]); zm = clm64(x[63:0] ^ x[127:64], y[63:0] ^ y[127:64]);
-        clm128 = {128'd0, z0} ^ ({128'd0, z1} << 128) ^ ({128'd0, zm ^ z0 ^ z1} << 64);
-    end endfunction
-    reg          v1 = 1'b0;
+    wire [127:0] ar = rev(a), br = rev(b);
+    // operands of the nine partial products: for each 64-bit half pair (lo, hi, lo^hi) the three 32-bit pairs (lo, hi, lo^hi)
+    wire [63:0]  xa [0:2]; wire [63:0] ya [0:2];
+    assign xa[0] = ar[63:0]; assign xa[1] = ar[127:64]; assign xa[2] = ar[63:0] ^ ar[127:64];
+    assign ya[0] = br[63:0]; assign ya[1] = br[127:64]; assign ya[2] = br[63:0] ^ br[127:64];
+    reg          v1 = 1'b0, v2 = 1'b0;
+    reg  [62:0]  z [0:2][0:2];                                     // z[h][k]: half pair h, 32-bit pair k (0 lo, 1 hi, 2 lo^hi)
+    integer h, k;
+    initial for (h = 0; h < 3; h = h + 1) for (k = 0; k < 3; k = k + 1) z[h][k] = 63'd0;
+    always @(posedge clk) begin
+        v1 <= iv;
+        for (h = 0; h < 3; h = h + 1) begin
+            z[h][0] <= clm32(xa[h][31:0], ya[h][31:0]); z[h][1] <= clm32(xa[h][63:32], ya[h][63:32]); z[h][2] <= clm32(xa[h][31:0] ^ xa[h][63:32], ya[h][31:0] ^ ya[h][63:32]);
+        end
+    end
+    function [126:0] comb64; input [62:0] z0, z1, zm; comb64 = {64'd0, z0} ^ ({64'd0, z1} << 64) ^ ({64'd0, zm ^ z0 ^ z1} << 32); endfunction
+    wire [126:0] c0 = comb64(z[0][0], z[0][1], z[0][2]), c1 = comb64(z[1][0], z[1][1], z[1][2]), cm = comb64(z[2][0], z[2][1], z[2][2]);
     reg  [254:0] pp = 255'd0;
-    wire [254:0] acc = clm128(rev(a), rev(b));
+    always @(posedge clk) begin v2 <= v1; pp <= {128'd0, c0} ^ ({128'd0, c1} << 128) ^ ({128'd0, cm ^ c0 ^ c1} << 64); end
     reg [133:0] t; reg [127:0] r;
     always @* begin
         t = {6'd0, pp[127:0]} ^ {7'd0, pp[254:128]} ^ ({7'd0, pp[254:128]} << 1) ^ ({7'd0, pp[254:128]} << 2) ^ ({7'd0, pp[254:128]} << 7);
         r = t[127:0] ^ {122'd0, t[133:128]} ^ ({122'd0, t[133:128]} << 1) ^ ({122'd0, t[133:128]} << 2) ^ ({122'd0, t[133:128]} << 7);
     end
-    always @(posedge clk) begin v1 <= iv; pp <= acc; ov <= v1; p <= rev(r); end
+    always @(posedge clk) begin ov <= v2; p <= rev(r); end
 endmodule

@@ -8,7 +8,7 @@ module tb_aes;
     reg iv = 0; reg [5:0] isa = 0; reg [127:0] ib = 0; wire ov; wire [127:0] ob;
     aes256_pipe #(.SAW(6)) a (.clk(clk), .en(1'b1), .rk_we(rk_we), .rk_sa(rk_sa), .rk_st(rk_st), .rk_d(rk_d), .iv(iv), .isa(isa), .ib(ib), .ov(ov), .ob(ob));
     reg gv = 0; reg [127:0] ga = 0, gb = 0; wire gov; wire [127:0] gp;
-    gfmul2 m (.clk(clk), .iv(gv), .a(ga), .b(gb), .ov(gov), .p(gp));
+    gfmul3 m (.clk(clk), .iv(gv), .a(ga), .b(gb), .ov(gov), .p(gp));
     integer n, s, nerr = 0, nout = 0, lat = 0;
     reg [127:0] y;
     always @(posedge clk) if (ov) begin
@@ -31,7 +31,7 @@ module tb_aes;
             y = 0;
             for (s = 0; s < 4; s = s + 1) begin
                 @(negedge clk); gv = 1; ga = y ^ vg[n][767 - 128 - 128*s -: 128]; gb = vg[n][767:640];
-                @(negedge clk); gv = 0; @(negedge clk); @(posedge clk); #0.1; y = gp;
+                @(negedge clk); gv = 0; @(negedge clk); @(negedge clk); @(posedge clk); #0.1; y = gp;
             end
             if (y !== vg[n][127:0]) begin nerr = nerr + 1; if (nerr < 6) $display("ghash vector %0d: got %h exp %h", n, y, vg[n][127:0]); end
         end
