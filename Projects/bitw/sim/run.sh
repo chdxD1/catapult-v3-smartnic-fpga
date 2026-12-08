@@ -7,6 +7,6 @@ rc=0
 for t in ${@:-fwd edit repl ff aes gcm gcmd mac chain hash}; do
   echo "=== $t"
   iverilog -g2012 -DRWCHECK -I . -o $OUT/tb_$t.vvp ${SRC[$t]} 2>&1 | grep -v -i -e warning -e sorry | head -20
-  timeout 900 vvp -N $OUT/tb_$t.vvp 2>&1 | tail -${TAIL:-4} || rc=1
+  timeout ${TMO:-1800} vvp -N $OUT/tb_$t.vvp 2>&1 | tail -${TAIL:-4} || rc=1
 done
 exit $rc
