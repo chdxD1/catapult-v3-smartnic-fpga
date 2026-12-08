@@ -17,6 +17,8 @@ module tb_gcm;
     // expectations: a queue of frames (bytes) in order
     reg [7:0] eb [0:65535]; integer eb_w = 0, eb_r = 0; integer elen [0:255]; integer el_w = 0, el_r = 0;
     integer nerr = 0, nrecv = 0, rpos = 0; reg inf = 0;
+    integer ngap = 0;
+    always @(posedge clk) if (inf && !ov) begin ngap = ngap + 1; if (ngap < 4) $display("t=%0t gap inside a frame at the output (the MAC cannot pause mid-frame)", $time); end
     always @(posedge clk) if (ov && ordy) begin
         if (osop && inf) begin nerr = nerr + 1; $display("sop inside a frame"); end
         if (!osop && !inf) begin nerr = nerr + 1; $display("word outside a frame"); end
@@ -68,7 +70,8 @@ module tb_gcm;
         end
         repeat (400) @(negedge clk);
         $display("frames sent %0d received %0d (esp %0d) errors %0d | stalls %0d ghash fifo %0d out fifo %0d", el_w, nrecv, ne, nerr, dbg[31:16], dbg[15:8], dbg[6:0]);
-        if (nerr == 0 && nrecv == el_w) $display("PASS"); else $display("FAIL");
+        $display("mid-frame gaps %0d", ngap);
+        if (nerr == 0 && nrecv == el_w && ngap == 0) $display("PASS"); else $display("FAIL");
         $finish;
     end
 endmodule

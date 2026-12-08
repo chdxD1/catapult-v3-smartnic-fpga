@@ -43,8 +43,9 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     sdp_ram #(128, SAW) r_h3 (.clk(clk), .we(sa_we && sa_ws == 3'd3), .waddr(sa_wa), .wdata(sa_wd), .raddr(gh_sa), .q(q_h3));
     sdp_ram #(128, SAW) r_h4 (.clk(clk), .we(sa_we && sa_ws == 3'd4), .waddr(sa_wa), .wdata(sa_wd), .raddr(gh_sa), .q(q_h4));
     // ---------------- flow control ----------------
-    wire         afull, gfull, tag_wait, c_flush;
-    wire         en  = !afull && !gfull && !tag_wait;              // the word pipeline (A..H, AES) moves
+    reg          afull = 1'b0, gfull = 1'b0;                        // registered FIFO levels (with slack for the words in flight)
+    wire         c_flush;
+    reg          en = 1'b1;                                        // the word pipeline (A..R, AES) moves; a register, so its fanout is cheap
     wire         adv = en && !c_flush;                             // the input side moves (C may be inserting words)
     assign irdy = adv;
     // ---------------- A: input register ----------------
@@ -160,7 +161,7 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     // comes from bank (gr + j) mod 4, so every bank has one write and one read port (RAM, not registers)
     reg  [7:0]   gw = 0, gr = 0, gw_d = 0, gw_d2 = 0;
     wire [7:0]   gcnt = gw_d2 - gr;                                                      // entries whose registered RAM data is current (written two cycles ago)
-    assign gfull = ((gw - gr) > 8'd100);
+    always @(posedge clk) gfull <= ((gw - gr) > 8'd96);
     wire [128:0] gq [0:3];                                                               // bank read data for the entry gr + j
     wire [128:0] gqb [0:3];                                                              // per bank
     wire [128:0] gwd [0:3]; wire gwe [0:3]; wire [4:0] gwa [0:3], gra [0:3];
@@ -187,7 +188,10 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     reg  [1:0] gr_wait = 2'd0;                                                           // cycles until the registered RAM data for gr..gr+3 is current after an issue
     wire       gr_ok = (gr_wait == 2'd0);
     wire h_last0 = gq[0][128], h_last1 = gq[1][128], h_last2 = gq[2][128], h_last3 = gq[3][128];
-    wire [2:0] m_sel = !gr_ok ? 3'd0 : (gcnt >= 1 && h_last0) ? 3'd1 : (gcnt >= 2 && h_last1) ? 3'd2 : (gcnt >= 3 && h_last2) ? 3'd3 : (gcnt >= 4) ? 3'd4 : 3'd0;
+    wire [2:0] m_sel_c = (gcnt >= 1 && h_last0) ? 3'd1 : (gcnt >= 2 && h_last1) ? 3'd2 : (gcnt >= 3 && h_last2) ? 3'd3 : (gcnt >= 4) ? 3'd4 : 3'd0;
+    reg  [2:0] m_sel_r = 3'd0;                                                           // registered: the read pointer must not feed the multipliers' first stage
+    always @(posedge clk) m_sel_r <= m_sel_c;
+    wire [2:0] m_sel = gr_ok ? m_sel_r : 3'd0;                                           // gr_wait covers the one-cycle lag after an issue
     wire       mv0, mv1, mv2, mv3; wire [127:0] mp0, mp1, mp2, mp3;
     wire [127:0] Ynew = mp0 ^ (mv1 ? mp1 : 128'd0) ^ (mv2 ? mp2 : 128'd0) ^ (mv3 ? mp3 : 128'd0);
     wire       issue = g_busy && (m_sel != 3'd0) && (!g_phase || (mv0 && !g_last));
@@ -220,63 +224,84 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     // ---------------- D2: ciphertext waits for the tag ----------------
     wire [255:0] g_in; wire [CTW-1:0] g_ctl;
     dlye #(256 + CTW, D2) d2 (.clk(clk), .en(en), .d({e_word, e_ctl}), .q({g_in, g_ctl}));
-    wire g_v = g_ctl[CTW-1], g_sop = g_ctl[CTW-2], g_icv0 = g_ctl[CTW-18], g_icv1 = g_ctl[CTW-19];
-    wire [4:0] g_ofs = g_ctl[CTW-20 -: 5];
-    wire g_ovalid = g_ctl[CTW-25], g_olast = g_ctl[CTW-26]; wire [5:0] g_olb = g_ctl[CTW-27 -: 6]; wire [3:0] g_s = g_ctl[CTW-33 -: 4];
-    wire g_esp = g_ctl[CTW-37], g_err = g_ctl[CTW-38], g_lastsw = g_ctl[0];
+    // ---------------- S / R: the pipeline enable is a register and acts one cycle late; R is where an ICV word waits for its tag,
+    // and the one-entry skid S takes the word already in flight when R stalls ----------------
+    wire         g_fresh = en && g_ctl[CTW-1];                                           // D2 shifted at the last edge and carries a word
+    reg          s_v = 0; reg [255:0] s_in = 0; reg [CTW-1:0] s_ctl = 0;
+    reg          rg_v = 0; reg [255:0] rg_in = 0; reg [CTW-1:0] rg_ctl = 0;
+    wire rg_sop = rg_ctl[CTW-2], rg_icv0 = rg_ctl[CTW-18], rg_icv1 = rg_ctl[CTW-19];
+    wire [4:0] rg_ofs = rg_ctl[CTW-20 -: 5];
+    wire rg_ovalid = rg_ctl[CTW-25], rg_olast = rg_ctl[CTW-26]; wire [5:0] rg_olb = rg_ctl[CTW-27 -: 6]; wire [3:0] rg_s = rg_ctl[CTW-33 -: 4];
+    wire rg_esp = rg_ctl[CTW-37], rg_err = rg_ctl[CTW-38], rg_lastsw = rg_ctl[0];
     wire [127:0] tag = tg[tg_r[2:0]];
     wire         tag_ok = (tg_w != tg_r);
-    assign tag_wait = g_v && g_icv0 && !tag_ok;                   // the ICV word may not pass before its tag exists
-    reg  [255:0] g_word; integer tb; reg [5:0] pos;
+    wire         r_stall = rg_v && rg_icv0 && !tag_ok;                                   // the ICV word may not pass before its tag exists
+    wire         h_emit  = rg_v && !r_stall;                                             // R moves on this cycle
+    wire         r_free  = !rg_v || h_emit;
+    wire         s_to_r  = r_free && s_v, g_to_r = r_free && !s_v && g_fresh, g_to_s = g_fresh && !g_to_r;
+    always @(posedge clk) begin
+        en <= !afull && !gfull && !r_stall && !s_v;
+        if (r_free) rg_v <= s_v || g_fresh;
+        if (s_to_r) begin rg_in <= s_in; rg_ctl <= s_ctl; end else if (g_to_r) begin rg_in <= g_in; rg_ctl <= g_ctl; end
+        if (g_to_s) begin s_v <= 1'b1; s_in <= g_in; s_ctl <= g_ctl; end else if (s_to_r) s_v <= 1'b0;
+        if (r_stall) c_stall <= c_stall + 32'd1;
+        if (h_emit && rg_icv1) tg_r <= tg_r + 4'd1;                                       // the tag is consumed with its last word
+        else if (h_emit && rg_icv0 && !(rg_ofs > 5'd16)) tg_r <= tg_r + 4'd1;
+        if (h_emit && rg_sop) begin c_fr <= c_fr + 32'd1; if (rg_esp) c_esp <= c_esp + 32'd1; end
+    end
+    reg  [255:0] rg_word; integer tb; reg [5:0] pos;                                     // R's word with the tag inserted
     always @* begin
-        g_word = g_in;
+        rg_word = rg_in;
         for (tb = 0; tb < 16; tb = tb + 1) begin
-            pos = {1'b0, g_ofs} + tb;
-            if (g_icv0 && pos < 32)  g_word[8*pos[4:0] +: 8] = tag[127 - 8*tb -: 8];
-            if (g_icv1 && pos >= 32) g_word[8*pos[4:0] +: 8] = tag[127 - 8*tb -: 8];
+            pos = {1'b0, rg_ofs} + tb;
+            if (rg_icv0 && pos < 32)  rg_word[8*pos[4:0] +: 8] = tag[127 - 8*tb -: 8];
+            if (rg_icv1 && pos >= 32) rg_word[8*pos[4:0] +: 8] = tag[127 - 8*tb -: 8];
         end
     end
+    // ---------------- R2: the tagged word, registered (tag mux and byte shifter in separate cycles) ----------------
+    reg          r2_v = 0, r2_sop = 0, r2_ovalid = 0, r2_olast = 0, r2_lastsw = 0, r2_err = 0; reg [5:0] r2_olb = 0; reg [3:0] r2_s = 0; reg [255:0] r2_word = 0;
     always @(posedge clk) begin
-        if (tag_wait) c_stall <= c_stall + 32'd1;
-        if (en && g_v && g_icv1) tg_r <= tg_r + 4'd1;                                   // the tag is consumed with its last word
-        else if (en && g_v && g_icv0 && !(g_ofs > 5'd16)) tg_r <= tg_r + 4'd1;
-        if (en && g_v && g_sop) begin c_fr <= c_fr + 32'd1; if (g_esp) c_esp <= c_esp + 32'd1; end
+        r2_v <= h_emit;
+        if (h_emit) begin r2_sop <= rg_sop; r2_ovalid <= rg_ovalid; r2_olast <= rg_olast; r2_lastsw <= rg_lastsw; r2_err <= rg_err; r2_olb <= rg_olb; r2_s <= rg_s; r2_word <= rg_word; end
     end
-    // ---------------- R: registered copy of the G stage (the tag mux and the byte shifter must not share a cycle) ----------------
-    reg          rg_v = 0, rg_sop = 0, rg_ovalid = 0, rg_olast = 0, rg_lastsw = 0, rg_err = 0; reg [5:0] rg_olb = 0; reg [3:0] rg_s = 0; reg [255:0] rg_word = 0;
-    always @(posedge clk) if (en) begin rg_v <= g_v; rg_sop <= g_sop; rg_ovalid <= g_ovalid; rg_olast <= g_olast; rg_lastsw <= g_lastsw; rg_err <= g_err; rg_olb <= g_olb; rg_s <= g_s; rg_word <= g_word; end
     // ---------------- H: shift back by s (output word w = shifted words w, w+1), output FIFO ----------------
     reg          h_hv = 0, h_hsop = 0, h_holast = 0, h_herr = 0; reg [5:0] h_holb = 0; reg [3:0] h_hs = 0; reg [255:0] h_hold = 0;
-    wire [511:0] h_win  = {rg_word, h_hold};
+    wire [511:0] h_win  = {r2_word, h_hold};
     wire [255:0] h_out  = h_win >> (8 * h_hs);                                            // held word with the arriving one as successor
-    wire [511:0] h_win2 = {256'd0, rg_word};
-    wire [255:0] h_out2 = h_win2 >> (8 * rg_s);                                            // arriving last word (no successor)
-    wire         emit_hold = en && rg_v && h_hv;
-    wire         emit_new  = en && rg_v && rg_lastsw && rg_ovalid;
-    // output FIFO: 64 x 265 as two RAM banks by address parity (the two words written in one cycle differ in parity); the read
-    // side keeps the head in a register (RAM latency hidden by reading the entry behind the head every cycle)
-    reg  [6:0]   of_w = 0, of_r = 0;
-    wire [6:0]   of_cnt = of_w - of_r;
-    assign afull = (of_cnt > 7'd48);
-    wire [264:0] w_hold = {h_herr, h_hsop, h_holast, h_holb, h_out}, w_new = {rg_err, rg_sop, rg_olast, rg_olb, h_out2};
-    wire [6:0]   a_new = of_w + {6'd0, emit_hold};
+    wire [511:0] h_win2 = {256'd0, r2_word};
+    wire [255:0] h_out2 = h_win2 >> (8 * r2_s);                                            // arriving last word (no successor)
+    wire         emit_hold = r2_v && h_hv;
+    wire         emit_new  = r2_v && r2_lastsw && r2_ovalid;
+    // output FIFO: 256 x 265 as two RAM banks by address parity (the two words written in one cycle differ in parity); the entry
+    // behind the head is read in advance so a pop costs no cycle. Store-and-forward: a frame is offered to the transmit MAC only
+    // when its last word is in (the MAC cannot pause inside a frame, and the GHASH may stall the engine mid-frame); a frame
+    // longer than the FIFO would deadlock, so frames are released early once the FIFO is nearly full (jumbo frames risk a gap)
+    reg  [8:0]   of_w = 0, of_r = 0;
+    wire [8:0]   of_cnt = of_w - of_r;
+    always @(posedge clk) afull <= (of_cnt > 9'd192);                                    // registered, with room for the words in flight
+    wire [264:0] w_hold = {h_herr, h_hsop, h_holast, h_holb, h_out}, w_new = {r2_err, r2_sop, r2_olast, r2_olb, h_out2};
+    wire [8:0]   a_new = of_w + {8'd0, emit_hold};
     wire         we0 = (emit_hold && !of_w[0]) || (emit_new && !a_new[0]), we1 = (emit_hold && of_w[0]) || (emit_new && a_new[0]);
     wire [264:0] wd0 = (emit_hold && !of_w[0]) ? w_hold : w_new, wd1 = (emit_hold && of_w[0]) ? w_hold : w_new;
-    wire [4:0]   wa0 = (emit_hold && !of_w[0]) ? of_w[5:1] : a_new[5:1], wa1 = (emit_hold && of_w[0]) ? of_w[5:1] : a_new[5:1];
-    wire [6:0]   of_rn = of_r + 7'd1;                                                    // the entry behind the head
+    wire [6:0]   wa0 = (emit_hold && !of_w[0]) ? of_w[7:1] : a_new[7:1], wa1 = (emit_hold && of_w[0]) ? of_w[7:1] : a_new[7:1];
+    wire [8:0]   of_rn = of_r + 9'd1;                                                    // the entry behind the head
     wire [264:0] oq0, oq1;
-    sdp_ram #(265, 5) r_of0 (.clk(clk), .we(we0), .waddr(wa0), .wdata(wd0), .raddr(of_rn[0] ? of_r[5:1] : of_rn[5:1]), .q(oq0));
-    sdp_ram #(265, 5) r_of1 (.clk(clk), .we(we1), .waddr(wa1), .wdata(wd1), .raddr(of_rn[0] ? of_rn[5:1] : of_r[5:1]), .q(oq1));
-    reg  [6:0]   of_wd = 0;                                                              // write pointer one cycle ago: entries below it are readable
-    wire [6:0]   of_cnt_rd = of_wd - of_r;
+    sdp_ram #(265, 7) r_of0 (.clk(clk), .we(we0), .waddr(wa0), .wdata(wd0), .raddr(of_rn[0] ? of_r[7:1] : of_rn[7:1]), .q(oq0));
+    sdp_ram #(265, 7) r_of1 (.clk(clk), .we(we1), .waddr(wa1), .wdata(wd1), .raddr(of_rn[0] ? of_rn[7:1] : of_r[7:1]), .q(oq1));
+    reg  [8:0]   of_wd = 0;                                                              // write pointer one cycle ago: entries below it are readable
+    wire [8:0]   of_cnt_rd = of_wd - of_r;
+    reg  [8:0]   tok = 9'd0;                                                             // complete frames in the FIFO (eop words written minus eop words popped)
+    reg          rd_inframe = 1'b0;                                                      // a frame is being read out
+    wire         tok_in = (emit_hold && h_holast) || (emit_new && r2_olast);
+    wire         tok_out = ov && ordy && oeop;
     always @(posedge clk) begin
-        of_w <= of_w + {6'd0, emit_hold} + {6'd0, emit_new}; of_wd <= of_w;
-        if (en && rg_v) begin h_hv <= rg_ovalid && !rg_lastsw; h_hold <= rg_word; h_hsop <= rg_sop; h_holast <= rg_olast; h_holb <= rg_olb; h_hs <= rg_s; h_herr <= rg_err; end
-        if (ov && ordy) of_r <= of_r + 7'd1;
+        of_w <= of_w + {8'd0, emit_hold} + {8'd0, emit_new}; of_wd <= of_w;
+        tok <= tok + {8'd0, tok_in} - {8'd0, tok_out};
+        if (ov && ordy) rd_inframe <= !oeop;
+        if (r2_v) begin h_hv <= r2_ovalid && !r2_lastsw; h_hold <= r2_word; h_hsop <= r2_sop; h_holast <= r2_olast; h_holb <= r2_olb; h_hs <= r2_s; h_herr <= r2_err; end
+        if (ov && ordy) of_r <= of_r + 9'd1;
     end
-    // head: the RAM is addressed with of_r (bank of_r[0]) and of_rn; both are valid one cycle after the pointer settles, so
-    // ov needs the entry to be older than one cycle (of_cnt_rd): written at edge T, addressed from T, q valid after T+1
-    assign ov = (of_cnt_rd != 7'd0);                                                      // head and head+1 are always addressed: no bubble after a pop
+    assign ov = (of_cnt_rd != 9'd0) && (rd_inframe || tok != 9'd0 || afull);              // whole frames only (early release when nearly full)
     assign {oerr, osop, oeop, olb, od} = of_r[0] ? oq1 : oq0;
     assign n_frames = c_fr; assign n_esp = c_esp; assign dbg = {c_stall[15:0], gcnt, 1'b0, of_cnt};
 endmodule
@@ -332,8 +357,9 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     sdp_ram #(128, SAW) r_h3 (.clk(clk), .we(sa_we && sa_ws == 3'd3), .waddr(sa_wa), .wdata(sa_wd), .raddr(gh_sa), .q(q_h3));
     sdp_ram #(128, SAW) r_h4 (.clk(clk), .we(sa_we && sa_ws == 3'd4), .waddr(sa_wa), .wdata(sa_wd), .raddr(gh_sa), .q(q_h4));
     // ---------------- flow control ----------------
-    wire         afull, gfull, tag_wait, c_flush;
-    wire         en  = !afull && !gfull && !tag_wait;
+    reg          afull = 1'b0, gfull = 1'b0;
+    wire         c_flush;
+    reg          en = 1'b1;
     wire         adv = en && !c_flush;
     assign irdy = 1'b1;                                            // never stalls the receive MAC
     // ---------------- elastic input: the receive MAC cannot be paused; a word that finds the buffer full drops the rest of its
@@ -521,7 +547,7 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     // comes from bank (gr + j) mod 4, so every bank has one write and one read port (RAM, not registers)
     reg  [7:0]   gw = 0, gr = 0, gw_d = 0, gw_d2 = 0;
     wire [7:0]   gcnt = gw_d2 - gr;                                                      // entries whose registered RAM data is current (written two cycles ago)
-    assign gfull = ((gw - gr) > 8'd100);
+    always @(posedge clk) gfull <= ((gw - gr) > 8'd96);
     wire [128:0] gq [0:3];                                                               // bank read data for the entry gr + j
     wire [128:0] gqb [0:3];                                                              // per bank
     wire [128:0] gwd [0:3]; wire gwe [0:3]; wire [4:0] gwa [0:3], gra [0:3];
@@ -547,7 +573,10 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     reg  [1:0] gr_wait = 2'd0;                                                           // cycles until the registered RAM data for gr..gr+3 is current after an issue
     wire       gr_ok = (gr_wait == 2'd0);
     wire h_last0 = gq[0][128], h_last1 = gq[1][128], h_last2 = gq[2][128], h_last3 = gq[3][128];
-    wire [2:0] m_sel = !gr_ok ? 3'd0 : (gcnt >= 1 && h_last0) ? 3'd1 : (gcnt >= 2 && h_last1) ? 3'd2 : (gcnt >= 3 && h_last2) ? 3'd3 : (gcnt >= 4) ? 3'd4 : 3'd0;
+    wire [2:0] m_sel_c = (gcnt >= 1 && h_last0) ? 3'd1 : (gcnt >= 2 && h_last1) ? 3'd2 : (gcnt >= 3 && h_last2) ? 3'd3 : (gcnt >= 4) ? 3'd4 : 3'd0;
+    reg  [2:0] m_sel_r = 3'd0;
+    always @(posedge clk) m_sel_r <= m_sel_c;
+    wire [2:0] m_sel = gr_ok ? m_sel_r : 3'd0;
     wire       mv0, mv1, mv2, mv3; wire [127:0] mp0, mp1, mp2, mp3;
     wire [127:0] Ynew = mp0 ^ (mv1 ? mp1 : 128'd0) ^ (mv2 ? mp2 : 128'd0) ^ (mv3 ? mp3 : 128'd0);
     wire       issue = g_busy && (m_sel != 3'd0) && (!g_phase || (mv0 && !g_last));
@@ -585,42 +614,56 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
             if (g_last) begin tg[tg_w[2:0]] <= Ynew ^ fi_ej0[fi_r[2:0]]; tg_w <= tg_w + 4'd1; fi_r <= fi_r + 4'd1; end
         end
     end
-    // ---------------- D2 / G: the plaintext waits for the tag; the ICV is compared when the frame's last output word passes ----------------
+    // ---------------- D2: the plaintext waits for the tag ----------------
     wire [255:0] g_in; wire [CTW-1:0] g_ctl;
     dlye #(256 + CTW, D2) d2 (.clk(clk), .en(en), .d({e_word, e_ctl}), .q({g_in, g_ctl}));
-    wire g_v = g_ctl[CTW-1], g_sop = g_ctl[CTW-2];
-    wire g_ovalid_r = g_ctl[CTW-37], g_olast = g_ctl[CTW-38]; wire [5:0] g_olb = g_ctl[CTW-39 -: 6]; wire [3:0] g_s = g_ctl[CTW-45 -: 4];
-    wire g_esp = g_ctl[CTW-49], g_err = g_ctl[CTW-50], g_lastsw = g_ctl[0];
-    wire [SAW-1:0] g_sa = g_ctl[1 +: SAW];
+    // ---------------- S / R: registered enable acting one cycle late; R is where the last word of an ESP frame waits for the
+    // verdict (tag and received ICV present), the skid S takes the word in flight ----------------
+    wire         g_fresh = en && g_ctl[CTW-1];
+    reg          s_v = 0; reg [255:0] s_in = 0; reg [CTW-1:0] s_ctl = 0;
+    reg          rg_v = 0; reg [255:0] rg_in = 0; reg [CTW-1:0] rg_ctl = 0;
+    wire rg_sop = rg_ctl[CTW-2];
+    wire rg_ovalid = rg_ctl[CTW-37], rg_olast = rg_ctl[CTW-38]; wire [5:0] rg_olb = rg_ctl[CTW-39 -: 6]; wire [3:0] rg_s = rg_ctl[CTW-45 -: 4];
+    wire rg_esp = rg_ctl[CTW-49], rg_err = rg_ctl[CTW-50], rg_lastsw = rg_ctl[0];
+    wire [SAW-1:0] rg_sa = rg_ctl[1 +: SAW];
     wire         tag_ok = (tg_w != tg_r), fx_ok = (fx_w != fx_r);
-    wire         g_fin = g_v && g_esp && g_lastsw;                                   // last shifted word of an ESP frame: verdict needed
-    assign tag_wait = g_fin && !(tag_ok && fx_ok);
+    wire         rg_fin = rg_v && rg_esp && rg_lastsw;                                   // last shifted word of an ESP frame: verdict needed
+    wire         r_stall = rg_fin && !(tag_ok && fx_ok);
+    wire         h_emit  = rg_v && !r_stall;
+    wire         r_free  = !rg_v || h_emit;
+    wire         s_to_r  = r_free && s_v, g_to_r = r_free && !s_v && g_fresh, g_to_s = g_fresh && !g_to_r;
     wire         icv_good = (tg[tg_r[2:0]] == fx_icv[fx_r[2:0]]);
+    wire         bad = rg_fin && !icv_good;
+    wire [SAW+11:0] sb = {rg_esp && rg_lastsw, rg_esp && !bad, fx_nh[fx_r[2:0]], fx_pad[fx_r[2:0]], rg_sa};
     always @(posedge clk) begin
-        if (tag_wait) c_stall <= c_stall + 32'd1;
-        if (en && g_fin) begin tg_r <= tg_r + 4'd1; fx_r <= fx_r + 4'd1; if (!icv_good) c_bad <= c_bad + 32'd1; end
-        if (en && g_v && g_sop) begin c_fr <= c_fr + 32'd1; if (g_esp) c_esp <= c_esp + 32'd1; end
+        en <= !afull && !gfull && !r_stall && !s_v;
+        if (r_free) rg_v <= s_v || g_fresh;
+        if (s_to_r) begin rg_in <= s_in; rg_ctl <= s_ctl; end else if (g_to_r) begin rg_in <= g_in; rg_ctl <= g_ctl; end
+        if (g_to_s) begin s_v <= 1'b1; s_in <= g_in; s_ctl <= g_ctl; end else if (s_to_r) s_v <= 1'b0;
+        if (r_stall) c_stall <= c_stall + 32'd1;
+        if (h_emit && rg_fin) begin tg_r <= tg_r + 4'd1; fx_r <= fx_r + 4'd1; if (!icv_good) c_bad <= c_bad + 32'd1; end
+        if (h_emit && rg_sop) begin c_fr <= c_fr + 32'd1; if (rg_esp) c_esp <= c_esp + 32'd1; end
     end
-    wire         bad = g_fin && !icv_good;
-    wire [SAW+11:0] sb = {g_esp && g_lastsw, g_esp && !bad, fx_nh[fx_r[2:0]], fx_pad[fx_r[2:0]], g_sa};
-    // ---------------- R: registered copy of the G stage (tag verdict and sideband included; the heads advance at G) ----------------
-    reg          rg_v = 0, rg_sop = 0, rg_ovalid = 0, rg_olast = 0, rg_lastsw = 0, rg_err = 0, rg_bad = 0; reg [5:0] rg_olb = 0; reg [3:0] rg_s = 0; reg [255:0] rg_in = 0; reg [SAW+11:0] rg_sb = 0;
-    always @(posedge clk) if (en) begin rg_v <= g_v; rg_sop <= g_sop; rg_ovalid <= g_ovalid_r; rg_olast <= g_olast; rg_lastsw <= g_lastsw; rg_err <= g_err; rg_olb <= g_olb; rg_s <= g_s; rg_in <= g_in; rg_bad <= bad; rg_sb <= sb; end
+    // ---------------- R2: registered word with its verdict and sideband (the heads advanced at R) ----------------
+    reg          r2_v = 0, r2_sop = 0, r2_ovalid = 0, r2_olast = 0, r2_lastsw = 0, r2_err = 0, r2_bad = 0; reg [5:0] r2_olb = 0; reg [3:0] r2_s = 0; reg [255:0] r2_in = 0; reg [SAW+11:0] r2_sb = 0;
+    always @(posedge clk) begin
+        r2_v <= h_emit;
+        if (h_emit) begin r2_sop <= rg_sop; r2_ovalid <= rg_ovalid; r2_olast <= rg_olast; r2_lastsw <= rg_lastsw; r2_err <= rg_err; r2_olb <= rg_olb; r2_s <= rg_s; r2_in <= rg_in; r2_bad <= bad; r2_sb <= sb; end
+    end
     // ---------------- H: shift back, output FIFO (with the sideband on the eop word) ----------------
     reg          h_hv = 0, h_hsop = 0, h_holast = 0, h_herr = 0; reg [5:0] h_holb = 0; reg [3:0] h_hs = 0; reg [255:0] h_hold = 0;
-    wire [511:0] h_win  = {rg_in, h_hold};
+    wire [511:0] h_win  = {r2_in, h_hold};
     wire [255:0] h_out  = h_win >> (8 * h_hs);
-    wire [511:0] h_win2 = {256'd0, rg_in};
-    wire [255:0] h_out2 = h_win2 >> (8 * rg_s);
-    wire         emit_hold = en && rg_v && h_hv;
-    wire         emit_new  = en && rg_v && rg_lastsw && rg_ovalid;
-    // the verdict belongs to the frame whose last shifted word is passing: it reaches the eop entry (held or new) in this cycle
+    wire [511:0] h_win2 = {256'd0, r2_in};
+    wire [255:0] h_out2 = h_win2 >> (8 * r2_s);
+    wire         emit_hold = r2_v && h_hv;
+    wire         emit_new  = r2_v && r2_lastsw && r2_ovalid;
     localparam OW = 265 + SAW + 12;
     reg  [6:0]   of_w = 0, of_r = 0;
     wire [6:0]   of_cnt = of_w - of_r;
-    assign afull = (of_cnt > 7'd48);
-    wire [OW-1:0] w_hold = {(h_holast && rg_lastsw) ? rg_sb : {(SAW+12){1'b0}}, h_herr || (h_holast && rg_lastsw && rg_bad), h_hsop, h_holast, h_holb, h_out};
-    wire [OW-1:0] w_new  = {rg_sb, rg_err || rg_bad, rg_sop, rg_olast, rg_olb, h_out2};
+    always @(posedge clk) afull <= (of_cnt > 7'd40);
+    wire [OW-1:0] w_hold = {(h_holast && r2_lastsw) ? r2_sb : {(SAW+12){1'b0}}, h_herr || (h_holast && r2_lastsw && r2_bad), h_hsop, h_holast, h_holb, h_out};
+    wire [OW-1:0] w_new  = {r2_sb, r2_err || r2_bad, r2_sop, r2_olast, r2_olb, h_out2};
     wire [6:0]   a_new = of_w + {6'd0, emit_hold};
     wire         we0 = (emit_hold && !of_w[0]) || (emit_new && !a_new[0]), we1 = (emit_hold && of_w[0]) || (emit_new && a_new[0]);
     wire [OW-1:0] wd0 = (emit_hold && !of_w[0]) ? w_hold : w_new, wd1 = (emit_hold && of_w[0]) ? w_hold : w_new;
@@ -633,7 +676,7 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire [6:0]   of_cnt_rd = of_wd - of_r;
     always @(posedge clk) begin
         of_w <= of_w + {6'd0, emit_hold} + {6'd0, emit_new}; of_wd <= of_w;
-        if (en && rg_v) begin h_hv <= rg_ovalid && !rg_lastsw; h_hold <= rg_in; h_hsop <= rg_sop; h_holast <= rg_olast; h_holb <= rg_olb; h_hs <= rg_s; h_herr <= rg_err; end
+        if (r2_v) begin h_hv <= r2_ovalid && !r2_lastsw; h_hold <= r2_in; h_hsop <= r2_sop; h_holast <= r2_olast; h_holb <= r2_olb; h_hs <= r2_s; h_herr <= r2_err; end
         if (ov && ordy) of_r <= of_r + 7'd1;
     end
     assign ov = (of_cnt_rd != 7'd0);                                                      // head and head+1 are always addressed: no bubble after a pop

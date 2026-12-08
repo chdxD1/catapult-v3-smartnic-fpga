@@ -47,6 +47,9 @@ What this means in practice:
 ## Connecting the NIC
 The ConnectX-4 Lx's PCIe x8 leaves the card on the OCuLink connector, which is the 8i (80-pin) variant. We bring it to the host with an [OCuLink 8i to 2x OCuLink 4i cable](https://www.amazon.de/dp/B0GSZKGSW6) and an [M.2 NVMe to OCuLink 4i host adapter](https://www.amazon.de/dp/B0BMPZDBWD) in an M.2 slot: the NIC then links at Gen3 x4, which is plenty for control traffic and the tests here. The NIC's SR-IOV VF BAR window is 200 MiB (200 VFs); it needs room below 4G or above-4G decoding in the BIOS.
 
+## Architecture
+Packet-flow block views of the `bitw` data path, one per feature (forwarding, punt/inject, BUM replication, ARP/ND responder, mirroring, ESP, feedback, flow control): [Projects/bitw/ARCHITECTURE.md](Projects/bitw/ARCHITECTURE.md).
+
 ## Layout
 - `Projects/` one directory per bitstream: Verilog top level, `*_sys.tcl` (Platform Designer system as a script, with the register map in its header), `.qsf` pins, `.sdc`. `bitw/` also has the reusable PCS (`pcs40.v`) and MAC (`mac40.v`) modules, the forwarding engine (`fwd.v`, table layouts in its header), the frame editor (`edit.v`), the generated CRC and hash networks (`gen/`) and iverilog testbenches (`sim/`: byte-exact references for the editor, directed cases for the forwarding engine, a loaded end-to-end chain).
 - `Tools/` host side: build and JTAG programming scripts, one Python tool per bitstream, the EVPN control-plane daemon, the end-to-end traffic tests. See `Tools/README.md`.
