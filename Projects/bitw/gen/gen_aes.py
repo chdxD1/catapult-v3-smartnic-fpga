@@ -110,7 +110,8 @@ if __name__ == "__main__" and "--esp" in sys.argv:
         ln = random.choice([70, 84, 100, 128, 129, 200, 333, 512, 1000, 1514]); p = random.choice([84, 100, 104, 120]); p = min(p, ln - 1)
         nh = random.choice([6, 17, 132, 58]); frame = random.randbytes(ln)
         rks = key_expand256(key); E = lambda b: int.from_bytes(encrypt_block(rks, b.to_bytes(16, "big")), "big"); H = E(0)
-        hp = [H, gf128_mul(H, H)]; hp.append(gf128_mul(hp[1], H)); hp.append(gf128_mul(hp[2], H))
+        hp = [H]
+        for _ in range(7): hp.append(gf128_mul(hp[-1], H))          # H^1..H^8
         lines.append(" ".join([f"{n % 16:02x}", key.hex(), f"{salt:08x}", f"{spi:08x}", f"{seq:016x}", f"{p:04x}", f"{nh:02x}", f"{ln:04x}", frame.hex(),
                                esp_encrypt(key, salt, spi, seq, frame, p, nh).hex(), b"".join(rks).hex(), "".join(f"{h:032x}" for h in hp)]))
     open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sim", "vec_esp.txt"), "w").write("\n".join(lines) + "\n")
@@ -145,7 +146,8 @@ if __name__ == "__main__" and "--esp" in sys.argv:
         if n % 7 == 6: enc = enc[:-1] + bytes([enc[-1] ^ 1])            # corrupted ICV
         ok, out, onh, opad = esp_decrypt(key, salt, enc, iplen)
         rks = key_expand256(key); E = lambda b: int.from_bytes(encrypt_block(rks, b.to_bytes(16, "big")), "big"); H = E(0)
-        hp = [H, gf128_mul(H, H)]; hp.append(gf128_mul(hp[1], H)); hp.append(gf128_mul(hp[2], H))
+        hp = [H]
+        for _ in range(7): hp.append(gf128_mul(hp[-1], H))          # H^1..H^8
         lines.append(" ".join([f"{n % 64:02x}", key.hex(), f"{salt:08x}", f"{spi:08x}", f"{iplen:02x}", f"{len(enc):04x}", enc.hex(), f"{int(ok):02x}", f"{len(out):04x}", out.hex(), f"{onh:02x}", f"{opad:02x}", b"".join(rks).hex(), "".join(f"{h:032x}" for h in hp)]))
     open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sim", "vec_espd.txt"), "w").write("\n".join(lines) + "\n")
     print("sim/vec_espd.txt written", file=sys.stderr)

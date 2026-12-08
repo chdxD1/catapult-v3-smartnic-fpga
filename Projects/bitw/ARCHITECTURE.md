@@ -148,7 +148,7 @@ flowchart LR
     subgraph gtx_in["gcm_tx"]
       c[C: shift to 16-byte lanes,<br/>trailer] --> d1[D1 delay] --> E[E: xor keystream,<br/>GHASH blocks] --> d2[D2 delay] --> R[R: wait for the tag,<br/>insert ICV] --> H[H: shift back] --> of[(output FIFO,<br/>store-and-forward)]
       aes[2 x AES-256 pipelines<br/>counter blocks] --> E
-      gh[GHASH: 4 GF multipliers,<br/>key powers per SA] --> R
+      gh[GHASH: 8 GF multipliers,<br/>key powers H^1..H^8 per SA] --> R
     end
     of --> txm[tx_mac]
   end
@@ -156,12 +156,16 @@ flowchart LR
     rxm[rx_mac] --> grx[gcm_rx: parse VXLAN + inner IP + ESP,<br/>SA by SPI, decrypt, strip ICV,<br/>verdict with the last word] --> fwdQ[fwd Q: act 6/7/9 with pop fields] --> editN[frame_edit N: remove ESP header<br/>and trailer, restore protocol] --> wl[workload]
     grx -- "bad ICV" --> err[err flag -> dropped at the transmitter]
   end
-  sa[(SA table: 15 round keys,<br/>salt/SPI/seq, H^1..H^4)] -.-> gtx & grx
+  sa[(SA table: 15 round keys,<br/>salt/SPI/seq, H^1..H^8)] -.-> gtx & grx
 ```
 
-Keys are expanded on the host (`aesgcm.py`); the sequence number advances in the editor per encrypted frame. The
-current GHASH scheduler issues groups of four blocks every fourth cycle (one block per cycle, about half of line rate for
-ESP traffic); the planned 8-block scheme restores line rate.
+Keys are expanded on the host (`aesgcm.py`, which also computes the key powers H^1..H^8); the sequence number advances
+in the editor per encrypted frame. GHASH works from a block FIFO (8 banks, up to 4 writes and 8 reads per cycle) and
+issues a group of up to eight blocks to eight pipelined GF(2^128) multipliers; block j of a group of m multiplies H^(m-j)
+and block 0 also carries the running hash, so the next group can be issued in the cycle the products arrive. The
+multipliers' latency of four cycles therefore sets the pace at eight blocks per four cycles, the two 128-bit lanes of a
+word per cycle: line rate. A group ends early at the block flagged last (the length block), so a frame never waits for
+the next one. (The first version issued groups of four, one block per cycle, about half of line rate.)
 
 * The decrypt engine never stalls the receive MAC: an elastic buffer absorbs the words while the pipeline is held, and a
   word that finds it full drops the rest of its frame (counted). The buffer releases a frame only once its first four
@@ -171,6 +175,10 @@ ESP traffic); the planned 8-block scheme restores line rate.
 * Both engines hold at most six ESP frames whose GHASH is still pending (the per-frame rings have eight entries); the
   pipeline enable, a register that acts one cycle late with a one-word skid, also stops on a nearly full GHASH block FIFO
   or output FIFO. The GHASH drains without the enable, so the guard cannot deadlock.
+* The encrypt engine's output FIFO counts a frame as complete only when its last word is readable (two cycles after the
+  write, like the data), not when it is written: released at the write, a reader standing at the frame's head could run
+  dry inside the frame when an enable bubble had separated the last words from the rest, and the transmit MAC cannot
+  pause inside a frame. (The 8-block GHASH exposed this in simulation; the earlier scheduler hid it most of the time.)
 * Everything that moves with the pipeline enable is clocked by it, including the read side of the per-stage round-key
   RAMs in the AES pipelines (a RAM that keeps following its address while the stages stand still hands the next stage the
   key of the block behind after a stall). Frame constants switch exactly with the first word at the lane stage, because

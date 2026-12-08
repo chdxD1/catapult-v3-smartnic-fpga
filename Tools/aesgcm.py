@@ -47,8 +47,9 @@ def gf128_mul(x, y):
         v = (v >> 1) ^ (R if v & 1 else 0)
     return z
 def sa_material(key):
-    """round keys (list of 15 bytes objects) and H^1..H^4 (ints, GCM bit order) for a 32-byte AES-256 key"""
+    """round keys (list of 15 bytes objects) and H^1..H^8 (ints, GCM bit order) for a 32-byte AES-256 key"""
     rks = key_expand256(key); h = int.from_bytes(encrypt_block(rks, bytes(16)), "big")
-    hp = [h, gf128_mul(h, h)]; hp.append(gf128_mul(hp[1], h)); hp.append(gf128_mul(hp[2], h))
+    hp = [h]
+    for _ in range(7): hp.append(gf128_mul(hp[-1], h))
     return rks, hp
 assert encrypt_block(key_expand256(bytes(range(32))), bytes.fromhex("00112233445566778899aabbccddeeff")).hex() == "8ea2b7ca516745bfeafc49904b496089"

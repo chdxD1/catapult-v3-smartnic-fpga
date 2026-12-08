@@ -183,7 +183,7 @@ module bitw (
         wire [255:0] td;
         if (s == 1) begin : esptx
             gcm_tx gtx (.clk(txclk[1][0]), .rk_we(etwe && etws == 4'd15 && etwa[4:0] < 5'd15), .rk_sa(etwa[12:5]), .rk_st(etwa[3:0]), .rk_d(etwd),
-                        .sa_we(etwe && etws == 4'd15 && etwa[4:0] >= 5'd17 && etwa[4:0] <= 5'd20), .sa_wa(etwa[12:5]), .sa_ws(etwa[2:0]), .sa_wd(etwd),
+                        .sa_we(etwe && etws == 4'd15 && etwa[4:0] >= 5'd17 && etwa[4:0] <= 5'd25 && etwa[4:0] != 5'd21), .sa_wa(etwa[12:5]), .sa_ws(etwa[4:0] >= 5'd22 ? etwa[3:0] - 4'd1 : etwa[3:0]), .sa_wd(etwd),
                         .iv(ev), .isop(esop), .ieop(eeop), .ierr(eerr), .ilb(elb), .id(ed), .irdy(erdy),
                         .ic_esp(oc_esp && ctl_reg[20]), .ic_sa(oc_sa), .ic_p(oc_p), .ic_len(oc_len), .ic_nh(oc_nh), .ic_seq(oc_seq), .ic_spi(oc_spi), .ic_salt(oc_salt),
                         .ov(tv_), .osop(tsop), .oeop(teop), .oerr(terr), .olb(tlb), .od(td), .ordy(trdy), .n_frames(), .n_esp(c_etx[1]), .dbg());
@@ -264,7 +264,7 @@ module bitw (
         wire [7:0]   sb_nh; wire [1:0] sb_pad; wire [7:0] sb_sa;
         if (s == 1) begin : esprx
             gcm_rx grx (.clk(rxclk[1][0]), .rk_we(twe && tws == 4'd15 && twa[4:0] < 5'd15), .rk_sa(twa[12:5]), .rk_st(twa[3:0]), .rk_d(twd),
-                        .sa_we(twe && tws == 4'd15 && twa[4:0] >= 5'd17), .sa_wa(twa[12:5]), .sa_ws(twa[4:0] == 5'd21 ? 3'd0 : twa[2:0]), .sa_wd(twd),
+                        .sa_we(twe && tws == 4'd15 && twa[4:0] >= 5'd17 && twa[4:0] <= 5'd25), .sa_wa(twa[12:5]), .sa_ws(twa[4:0] == 5'd21 ? 4'd0 : twa[4:0] >= 5'd22 ? twa[3:0] - 4'd1 : twa[3:0]), .sa_wd(twd),
                         .iv(fv[1] && ctl_reg[20]), .isop(fsop[1]), .ieop(feop[1]), .ierr(ferr[1]), .ilb(flb[1]), .id(fd[1]), .irdy(),
                         .ov(xv), .osop(xsop), .oeop(xeop), .oerr(xerr), .olb(xlb), .od(xd), .sb_esp(sb_esp), .sb_ok(sb_ok), .sb_nh(sb_nh), .sb_pad(sb_pad), .sb_sa(sb_sa), .ordy(1'b1),
                         .n_frames(), .n_esp(c_erx[1]), .n_bad(c_ebad[1]), .n_ovf(c_eovf[1]), .dbg());

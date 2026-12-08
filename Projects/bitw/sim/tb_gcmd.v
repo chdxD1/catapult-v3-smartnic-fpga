@@ -6,7 +6,7 @@
 module tb_gcmd;
     reg clk = 0; always #3.1 clk = ~clk;
     reg rk_we = 0; reg [5:0] rk_sa = 0; reg [3:0] rk_st = 0; reg [127:0] rk_d = 0;
-    reg sa_we = 0; reg [5:0] sa_wa = 0; reg [2:0] sa_ws = 0; reg [127:0] sa_wd = 0;
+    reg sa_we = 0; reg [5:0] sa_wa = 0; reg [3:0] sa_ws = 0; reg [127:0] sa_wd = 0;
     reg iv = 0, isop = 0, ieop = 0, ierr = 0; reg [5:0] ilb = 0; reg [255:0] id = 0; wire irdy;
     wire ov, osop, oeop, oerr; wire [5:0] olb; wire [255:0] od; reg ordy = 0; wire [31:0] nf, ne, nb, dbg;
     wire sb_esp, sb_ok; wire [7:0] sb_nh; wire [1:0] sb_pad; wire [5:0] sb_sa;
@@ -74,7 +74,7 @@ module tb_gcmd;
     end
     integer fd, n, i, r, rounds, rd, gapp, ifg;
     reg [7:0] vsa; reg [255:0] vkey; reg [31:0] vsalt, vspi; reg [7:0] viplen, vok, vnh, vpad; reg [15:0] vlin, vlout;
-    reg [12399:0] vfr, vout; reg [1919:0] vrk; reg [511:0] vhp;
+    reg [12399:0] vfr, vout; reg [1919:0] vrk; reg [1023:0] vhp;
     reg [7:0] fb [0:1600]; integer flen;
     task send; input esp; input integer olen; integer pos, m; begin
         for (m = 0; m < olen; m = m + 1) begin eb[eb_w & EBM] = esp ? vout[8*(olen-1-m) +: 8] : fb[m]; eb_w = eb_w + 1; end
@@ -107,7 +107,7 @@ module tb_gcmd;
                     for (i = 0; i < 15; i = i + 1) begin @(negedge clk); rk_we = 1; rk_sa = n; rk_st = i; rk_d = bswap(vrk[1919 - 128*i -: 128]); end
                     @(negedge clk); rk_we = 0;
                     @(negedge clk); sa_we = 1; sa_wa = n; sa_ws = 0; sa_wd = {vsalt, vspi, 1'b1, 63'd0};
-                    for (i = 1; i <= 4; i = i + 1) begin @(negedge clk); sa_we = 1; sa_wa = n; sa_ws = i; sa_wd = vhp[511 - 128*(i-1) -: 128]; end
+                    for (i = 1; i <= 8; i = i + 1) begin @(negedge clk); sa_we = 1; sa_wa = n; sa_ws = i; sa_wd = vhp[1023 - 128*(i-1) -: 128]; end
                     @(negedge clk); sa_we = 0;
                 end
                 send(1, vlout);

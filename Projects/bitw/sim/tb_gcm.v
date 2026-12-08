@@ -5,7 +5,7 @@
 module tb_gcm;
     reg clk = 0; always #3.1 clk = ~clk;
     reg rk_we = 0; reg [5:0] rk_sa = 0; reg [3:0] rk_st = 0; reg [127:0] rk_d = 0;
-    reg sa_we = 0; reg [5:0] sa_wa = 0; reg [2:0] sa_ws = 0; reg [127:0] sa_wd = 0;
+    reg sa_we = 0; reg [5:0] sa_wa = 0; reg [3:0] sa_ws = 0; reg [127:0] sa_wd = 0;
     reg iv = 0, isop = 0, ieop = 0, ierr = 0; reg [5:0] ilb = 0; reg [255:0] id = 0; wire irdy;
     reg ic_esp = 0; reg [5:0] ic_sa = 0; reg [13:0] ic_p = 0, ic_len = 0; reg [7:0] ic_nh = 0; reg [63:0] ic_seq = 0; reg [31:0] ic_spi = 0, ic_salt = 0;
     wire ov, osop, oeop, oerr; wire [5:0] olb; wire [255:0] od; reg ordy = 0; wire [31:0] nf, ne, dbg;
@@ -53,7 +53,7 @@ module tb_gcm;
     // vectors
     integer fd, n, i, r, nvec = 0, rounds, rd, gapp, ifg;
     reg [7:0] vsa; reg [255:0] vkey; reg [31:0] vsalt, vspi; reg [63:0] vseq; reg [15:0] vp, vlen; reg [7:0] vnh;
-    reg [12111:0] vfr; reg [12399:0] vout; reg [1919:0] vrk; reg [511:0] vhp;
+    reg [12111:0] vfr; reg [12399:0] vout; reg [1919:0] vrk; reg [1023:0] vhp;
     reg [7:0] fb [0:1600]; integer flen, olen, lpay, pad;
     task send; input esp; input integer len; integer pos, m; begin
         for (m = 0; m < len; m = m + 1) begin eb[eb_w & EBM] = esp ? vout[8*(olen-1-m) +: 8] : fb[m]; eb_w = eb_w + 1; end
@@ -87,7 +87,7 @@ module tb_gcm;
                 if (rd == 0) begin
                     for (i = 0; i < 15; i = i + 1) begin @(negedge clk); rk_we = 1; rk_sa = n; rk_st = i; rk_d = bswap(vrk[1919 - 128*i -: 128]); end
                     @(negedge clk); rk_we = 0;
-                    for (i = 1; i <= 4; i = i + 1) begin @(negedge clk); sa_we = 1; sa_wa = n; sa_ws = i; sa_wd = vhp[511 - 128*(i-1) -: 128]; end
+                    for (i = 1; i <= 8; i = i + 1) begin @(negedge clk); sa_we = 1; sa_wa = n; sa_ws = i; sa_wd = vhp[1023 - 128*(i-1) -: 128]; end
                     @(negedge clk); sa_we = 0;
                 end
                 send(1, olen);

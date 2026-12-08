@@ -105,7 +105,7 @@ class Tables:
         k = bytes.fromhex(key); rks, hp = aesgcm.sa_material(k)
         for i, rk in enumerate(rks): self.write(TBL["sa"], base | i, int.from_bytes(rk, "little"))
         self.write(TBL["sa"], base | 16, (int(salt) & 0xFFFFFFFF) << 96 | (int(spi) & 0xFFFFFFFF) << 64 | (int(seq) & (1 << 64) - 1))
-        for i, h in enumerate(hp): self.write(TBL["sa"], base | (17 + i), h)
+        for i, h in enumerate(hp): self.write(TBL["sa"], base | (17 + i if i < 4 else 18 + i), h)      # H^1..H^4 in words 17..20, H^5..H^8 in 22..25 (21 = salt/SPI/valid)
         self.write(TBL["sa"], base | 21, (int(salt) & 0xFFFFFFFF) << 96 | (int(spi) & 0xFFFFFFFF) << 64 | 1 << 63)
         self.st["sa"][str(idx)] = dict(key=key, salt=int(salt), spi=int(spi), seq=int(seq)); self.save()
     def session(self, idx, vtep_ip="0.0.0.0", vtep_mac="00:00:00:00:00:00", vni=0, rmac="00:00:00:00:00:00", gre_sip="0.0.0.0", gre_dip="0.0.0.0", sa=None, delete=False):
