@@ -160,6 +160,11 @@ module frame_edit (
     reg  [15:0]  inner_len_r = 0, esp_extra_r = 0; reg [15:0] ietype_r = 0; reg [7:0] onh_r = 0;
     reg  [95:0]  eth_r = 0, inner_macs_r = 0;
     wire [15:0]  inner_len = (act == 4'd5) ? in_len - (tag0 ? 16'd4 : 16'd0) : (act == 4'd11) ? in_len - (dcp ? 16'd50 : 16'd0) + (s_v6 ? 16'd58 : 16'd38) + (s_enc ? esp_extra11 : 16'd0) : in_len - {8'd0, l3_off} + 16'd14 + (enc ? esp_extra : 16'd0);
+    // H2: the inner length from the fields registered at H1 (buf0 -> tag -> IP offset -> adders was the longest NIC-side path);
+    // the header checksums that need it move to H2b
+    wire [15:0]  pay_h2 = in_len - {8'd0, l3_r} - {8'd0, iplen_r};
+    wire [1:0]   epad_h2 = 2'd0 - (pay_h2[1:0] + 2'd2);
+    wire [15:0]  inner_len_h2 = (act == 4'd5) ? in_len - (tag0_r ? 16'd4 : 16'd0) : (act == 4'd11) ? in_len - (dcp ? 16'd50 : 16'd0) + (s_v6 ? 16'd58 : 16'd38) + (s_enc ? esp_extra11 : 16'd0) : in_len - {8'd0, l3_r} + 16'd14 + (enc ? {14'd0, epad_h2} + 16'd34 : 16'd0);
     // H2 (+ H2b for the neighbour advertisement checksum: partial sums, then their total, folded in H3)
     reg  [15:0]  ip_len_r = 0, udp_len_r = 0; reg [19:0] csum1_r = 0; reg [19:0] hsum_r = 0; reg [319:0] iph_out_r = 0;
     function [19:0] hsum; input [319:0] h; integer i; begin hsum = 20'd0; for (i = 0; i < 10; i = i + 1) if (i != 5) hsum = hsum + {h[16*i +: 8], h[16*i+8 +: 8]}; end endfunction   // IPv4 header words, checksum field excluded
@@ -300,7 +305,7 @@ module frame_edit (
         // head build pipeline: H1 (field extraction) -> H2 (sums) -> H3 (assembly)
         h1 <= active && !a_ready && !h1 && !h2 && !h2b && !h3 && head_words_in && (act != 4'd1);
         if (h1 && !start) begin
-            tag0_r <= tag0; v6_r <= is_v6; l3_r <= l3_off; iplen_r <= iplen; etype_r <= etype; iph_r <= iph_in; inner_len_r <= inner_len;
+            tag0_r <= tag0; v6_r <= is_v6; l3_r <= l3_off; iplen_r <= iplen; etype_r <= etype; iph_r <= iph_in;
             eth_r <= buf0[95:0]; inner_macs_r <= H[8*50 +: 96]; ns_tgt_r <= H[8*(l3_off + 8'd48) +: 128];
             esp_extra_r <= esp_extra; ietype_r <= H[8*62 +: 16]; onh_r <= is_v6 ? iph_in[8*6 +: 8] : iph_in[8*9 +: 8];
             if (act != 4'd11) begin esalt_r <= q_esa[127:96]; espi_r <= q_esa[95:64]; eseq_r <= q_esa[63:0]; end
@@ -310,19 +315,21 @@ module frame_edit (
         h2 <= h1 && active && !a_ready && !start;
         if (h2 && !start) begin
             s_tgt_r <= sum8w(ns_tgt_r); s_src_r <= sum8w(iph_r[8*8 +: 128]);
-            ip_len_r <= inner_len_r + 16'd36; udp_len_r <= inner_len_r + 16'd16;
-            csum1_r <= 20'h4500 + (inner_len_r + 16'd36) + 20'h4000 + 20'h4011 + my_ip[31:16] + my_ip[15:0] + rip_e[31:16] + rip_e[15:0];
+            inner_len_r <= inner_len_h2; ip_len_r <= inner_len_h2 + 16'd36; udp_len_r <= inner_len_h2 + 16'd16;
             if (act == 4'd11) begin                                    // outer from the session; GRE carrier header and its checksum
                 rip <= s_vtep_ip; rmac <= s_vtep_mac; vni <= s_vni; gsip_r <= s_gsip; gdip_r <= s_gdip; rmac_g_r <= s_rmac;
                 gv6_r <= s_v6; gsip6_r <= s_gsip6; gdip6_r <= s_gdip6;
-                totg_r <= s_v6 ? inner_len_r - 16'd54 : inner_len_r - 16'd14;      // IPv6: payload length (GRE + frame); IPv4: total length
-                csumg1_r <= 20'h4500 + (inner_len_r - 16'd14) + 20'h4000 + {12'h40, gproto} + s_gsip[31:16] + s_gsip[15:0] + s_gdip[31:16] + s_gdip[15:0];
+                totg_r <= s_v6 ? inner_len_h2 - 16'd54 : inner_len_h2 - 16'd14;      // IPv6: payload length (GRE + frame); IPv4: total length
                 esalt_r <= q_esa[127:96]; espi_r <= q_esa[95:64]; eseq_r <= q_esa[63:0];   // the session's SA (read address known since H1)
             end
             iph_out_r <= iph_mod;
         end
         h2b <= h2 && active && !a_ready && !start;
-        if (h2b && !start) begin tot_r <= {s_tgt_r, 1'b0} + {1'b0, s_src_r} + {1'b0, s_mc}; hsum_r <= hsum(iph_out_r); end   // the target is in the pseudo header and the body
+        if (h2b && !start) begin
+            tot_r <= {s_tgt_r, 1'b0} + {1'b0, s_src_r} + {1'b0, s_mc}; hsum_r <= hsum(iph_out_r);                       // the target is in the pseudo header and the body
+            csum1_r <= 20'h4500 + ip_len_r + 20'h4000 + 20'h4011 + my_ip[31:16] + my_ip[15:0] + rip_e[31:16] + rip_e[15:0];
+            csumg1_r <= 20'h4500 + (inner_len_r - 16'd14) + 20'h4000 + {12'h40, gproto} + gsip_r[31:16] + gsip_r[15:0] + gdip_r[31:16] + gdip_r[15:0];
+        end
         h3 <= h2b && active && !a_ready && !start;
         if (h3 && !start) begin
             A <= n_A; alen <= n_alen; kskip <= n_k; a_ready <= 1'b1;
