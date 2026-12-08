@@ -12,7 +12,35 @@ module sdp_ram #(parameter W = 32, AW = 9) (
     initial for (i = 0; i < (1 << AW); i = i + 1) mem[i] = {W{1'b0}};
     always @(posedge clk) begin
         if (we) mem[waddr] <= wdata;
+`ifdef RWCHECK
+        q <= (we && waddr == raddr) ? {W{1'bx}} : mem[raddr];   // a same-address read-during-write is undefined in the RAM block: make it visible
+`else
         q <= mem[raddr];
+`endif
+    end
+endmodule
+
+// the same with a read enable: the output register moves only with re (for pipelines whose stages move with an enable:
+// a read that keeps following the address would hand the next stage the key of the block behind after a stall)
+module sdp_ram_re #(parameter W = 32, AW = 9) (
+    input  wire          clk,
+    input  wire          we,
+    input  wire [AW-1:0] waddr,
+    input  wire [W-1:0]  wdata,
+    input  wire          re,
+    input  wire [AW-1:0] raddr,
+    output reg  [W-1:0]  q = {W{1'b0}}
+);
+    reg [W-1:0] mem [0:(1<<AW)-1];
+    integer i;
+    initial for (i = 0; i < (1 << AW); i = i + 1) mem[i] = {W{1'b0}};
+    always @(posedge clk) begin
+        if (we) mem[waddr] <= wdata;
+`ifdef RWCHECK
+        if (re) q <= (we && waddr == raddr) ? {W{1'bx}} : mem[raddr];
+`else
+        if (re) q <= mem[raddr];
+`endif
     end
 endmodule
 

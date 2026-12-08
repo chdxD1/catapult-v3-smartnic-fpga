@@ -59,8 +59,21 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     end
     // ---------------- B: frame constants (registered at the sop, used by C from the sop word on) ----------------
     reg          b_v = 0, b_sop = 0, b_eop = 0, b_err = 0; reg [255:0] b_d = 0;
-    reg          f_esp = 0; reg [SAW-1:0] f_sa = 0; reg [3:0] f_s = 0; reg [13:0] f_p1 = 0, f_lpay = 0, f_lp = 0, f_icv = 0, f_outlen = 0;
-    reg  [9:0]   f_p16 = 0, f_nb = 0, f_nsw = 0, f_now = 0; reg [1:0] f_pad = 0; reg [7:0] f_nh = 0; reg [63:0] f_seq = 0; reg [31:0] f_salt = 0, f_spi = 0;
+    // pb_*: constants of the frame whose sop is in B; fc_*: of the frame C is working on (taken over with its sop word: the next
+    // frame's sop may already sit in B while C still emits this frame's trailer words)
+    reg          pb_esp = 0; reg [SAW-1:0] pb_sa = 0; reg [3:0] pb_s = 0; reg [13:0] pb_p1 = 0, pb_lpay = 0, pb_lp = 0, pb_icv = 0, pb_outlen = 0;
+    reg  [9:0]   pb_p16 = 0, pb_nb = 0, pb_nsw = 0, pb_now = 0; reg [1:0] pb_pad = 0; reg [7:0] pb_nh = 0; reg [63:0] pb_seq = 0; reg [31:0] pb_salt = 0, pb_spi = 0;
+    reg          fc_esp = 0; reg [SAW-1:0] fc_sa = 0; reg [3:0] fc_s = 0; reg [13:0] fc_p1 = 0, fc_lpay = 0, fc_lp = 0, fc_icv = 0, fc_outlen = 0;
+    reg  [9:0]   fc_p16 = 0, fc_nb = 0, fc_nsw = 0, fc_now = 0; reg [1:0] fc_pad = 0; reg [7:0] fc_nh = 0; reg [63:0] fc_seq = 0; reg [31:0] fc_salt = 0, fc_spi = 0;
+    wire         ld;
+    wire         f_esp = ld ? pb_esp : fc_esp; wire [SAW-1:0] f_sa = ld ? pb_sa : fc_sa; wire [3:0] f_s = ld ? pb_s : fc_s;
+    wire [13:0]  f_p1 = ld ? pb_p1 : fc_p1, f_lpay = ld ? pb_lpay : fc_lpay, f_lp = ld ? pb_lp : fc_lp, f_icv = ld ? pb_icv : fc_icv, f_outlen = ld ? pb_outlen : fc_outlen;
+    wire [9:0]   f_p16 = ld ? pb_p16 : fc_p16, f_nb = ld ? pb_nb : fc_nb, f_nsw = ld ? pb_nsw : fc_nsw, f_now = ld ? pb_now : fc_now;
+    wire [1:0]   f_pad = ld ? pb_pad : fc_pad; wire [7:0] f_nh = ld ? pb_nh : fc_nh; wire [63:0] f_seq = ld ? pb_seq : fc_seq; wire [31:0] f_salt = ld ? pb_salt : fc_salt, f_spi = ld ? pb_spi : fc_spi;
+    always @(posedge clk) if (ld) begin
+        fc_esp <= pb_esp; fc_sa <= pb_sa; fc_s <= pb_s; fc_p1 <= pb_p1; fc_lpay <= pb_lpay; fc_lp <= pb_lp; fc_icv <= pb_icv; fc_outlen <= pb_outlen;
+        fc_p16 <= pb_p16; fc_nb <= pb_nb; fc_nsw <= pb_nsw; fc_now <= pb_now; fc_pad <= pb_pad; fc_nh <= pb_nh; fc_seq <= pb_seq; fc_salt <= pb_salt; fc_spi <= pb_spi;
+    end
     wire [3:0]   s_c    = a_esp ? (4'd0 - a_p[3:0]) : 4'd0;        // (16 - p mod 16) mod 16
     wire [13:0]  p1_c   = a_p + {10'd0, s_c};
     wire [13:0]  lpay_c = a_len - a_p;
@@ -72,9 +85,9 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     always @(posedge clk) if (adv) begin
         b_v <= a_v; b_sop <= a_sop; b_eop <= a_eop; b_err <= a_err; b_d <= a_d;
         if (a_v && a_sop) begin
-            f_esp <= a_esp; f_sa <= a_sa; f_s <= s_c; f_p1 <= p1_c; f_p16 <= p1_c[13:4]; f_lpay <= lpay_c; f_pad <= pad_c; f_lp <= lp_c;
-            f_nb <= (lp_c + 14'd15) >> 4; f_icv <= icv_c; f_outlen <= outlen_c; f_nsw <= (shlen_c + 15'd31) >> 5; f_now <= (outlen_c + 14'd31) >> 5;
-            f_nh <= a_nh; f_seq <= a_seq; f_salt <= a_salt; f_spi <= a_spi;
+            pb_esp <= a_esp; pb_sa <= a_sa; pb_s <= s_c; pb_p1 <= p1_c; pb_p16 <= p1_c[13:4]; pb_lpay <= lpay_c; pb_pad <= pad_c; pb_lp <= lp_c;
+            pb_nb <= (lp_c + 14'd15) >> 4; pb_icv <= icv_c; pb_outlen <= outlen_c; pb_nsw <= (shlen_c + 15'd31) >> 5; pb_now <= (outlen_c + 14'd31) >> 5;
+            pb_nh <= a_nh; pb_seq <= a_seq; pb_salt <= a_salt; pb_spi <= a_spi;
         end
     end
     // ---------------- C: shift by s, trailer, lane control, keystream issue ----------------
@@ -82,6 +95,7 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     reg  [9:0]   c_w = 0;                                          // shifted word index
     reg          c_fl = 0;                                         // generating words beyond the input (eop seen)
     wire         c_take = adv && b_v;
+    assign       ld     = c_take && b_sop;                                      // the sop word takes over the frame constants
     wire         c_go   = c_take || (en && c_fl);
     wire [9:0]   w      = c_w;
     wire [255:0] cur    = c_fl ? 256'd0 : b_d;
@@ -239,9 +253,9 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire         h_emit  = rg_v && !r_stall;                                             // R moves on this cycle
     wire         r_free  = !rg_v || h_emit;
     wire         s_to_r  = r_free && s_v, g_to_r = r_free && !s_v && g_fresh, g_to_s = g_fresh && !g_to_r;
-    wire         inflight_full = ((fi_w - tg_r) >= 4'd6);                                 // ESP frames between E and R: the 8-entry frame rings must not wrap
-    always @(posedge clk) begin
-        en <= !afull && !gfull && !r_stall && !s_v && !inflight_full;
+    wire         fi_full = ((fi_w - fi_r) >= 4'd6);                                       // ESP frames whose GHASH is pending: the 8-entry frame rings must not wrap
+    always @(posedge clk) begin                                                            // (GHASH drains without en, so this cannot deadlock)
+        en <= !afull && !gfull && !r_stall && !s_v && !fi_full;
         if (r_free) rg_v <= s_v || g_fresh;
         if (s_to_r) begin rg_in <= s_in; rg_ctl <= s_ctl; end else if (g_to_r) begin rg_in <= g_in; rg_ctl <= g_ctl; end
         if (g_to_s) begin s_v <= 1'b1; s_in <= g_in; s_ctl <= g_ctl; end else if (s_to_r) s_v <= 1'b0;
@@ -289,14 +303,14 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire [264:0] oq0, oq1;
     sdp_ram #(265, 7) r_of0 (.clk(clk), .we(we0), .waddr(wa0), .wdata(wd0), .raddr(of_rn[0] ? of_r[7:1] : of_rn[7:1]), .q(oq0));
     sdp_ram #(265, 7) r_of1 (.clk(clk), .we(we1), .waddr(wa1), .wdata(wd1), .raddr(of_rn[0] ? of_rn[7:1] : of_r[7:1]), .q(oq1));
-    reg  [8:0]   of_wd = 0;                                                              // write pointer one cycle ago: entries below it are readable
-    wire [8:0]   of_cnt_rd = of_wd - of_r;
+    reg  [8:0]   of_wd = 0, of_wd2 = 0;                                                  // write pointer two cycles ago: entries below it are readable (a read of
+    wire [8:0]   of_cnt_rd = of_wd2 - of_r;                                              // head+1 presented in the cycle of its write would return undefined data)
     reg  [8:0]   tok = 9'd0;                                                             // complete frames in the FIFO (eop words written minus eop words popped)
     reg          rd_inframe = 1'b0;                                                      // a frame is being read out
     wire         tok_in = (emit_hold && h_holast) || (emit_new && r2_olast);
     wire         tok_out = ov && ordy && oeop;
     always @(posedge clk) begin
-        of_w <= of_w + {8'd0, emit_hold} + {8'd0, emit_new}; of_wd <= of_w;
+        of_w <= of_w + {8'd0, emit_hold} + {8'd0, emit_new}; of_wd <= of_w; of_wd2 <= of_wd;
         tok <= tok + {8'd0, tok_in} - {8'd0, tok_out};
         if (ov && ordy) rd_inframe <= !oeop;
         if (r2_v) begin h_hv <= r2_ovalid && !r2_lastsw; h_hold <= r2_word; h_hsop <= r2_sop; h_holast <= r2_olast; h_holb <= r2_olb; h_hs <= r2_s; h_herr <= r2_err; end
@@ -365,23 +379,26 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     assign irdy = 1'b1;                                            // never stalls the receive MAC
     // ---------------- elastic input: the receive MAC cannot be paused; a word that finds the buffer full drops the rest of its
     // frame and a terminating eop word flagged err follows, so framing survives (counted in n_ovf) ----------------
-    reg  [6:0]   ib_w = 0, ib_r = 0, ib_wd = 0; reg ib_drop = 0; reg [31:0] c_ovf = 0;
-    wire [6:0]   ib_cnt = ib_w - ib_r, ib_cnt_rd = ib_wd - ib_r;
+    reg  [6:0]   ib_w = 0, ib_r = 0, ib_wd = 0, ib_wd2 = 0; reg ib_drop = 0; reg [31:0] c_ovf = 0;
+    wire [6:0]   ib_cnt = ib_w - ib_r, ib_cnt_rd = ib_wd2 - ib_r;                        // readable two cycles after the write (the look-ahead read of ib_r+1 must not meet its write)
     wire         ib_full = (ib_cnt >= 7'd60);
     reg  [255:0] dm; integer bi;
     always @* begin dm = id; for (bi = 0; bi < 32; bi = bi + 1) if (ieop && bi >= ilb) dm[8*bi +: 8] = 8'd0; end
-    reg          ib_we; reg [264:0] ib_wdat;
+    // a frame that finds the buffer full at its sop is dropped whole (nothing of it is written); one that overflows midway
+    // is cut with a terminating eop word flagged err. Words outside a frame (no sop admitted) are never written: an orphan
+    // eop word would be taken for a frame by the stages behind
+    reg          ib_we; reg [264:0] ib_wdat; reg ib_inf = 0;                               // ib_inf: a sop was written, its eop not yet
     always @* begin
         ib_we = 1'b0; ib_wdat = {ierr, isop, ieop, ilb, dm};
         if (iv) begin
-            if (ib_drop) begin if (ieop) begin ib_we = 1'b1; ib_wdat = {1'b1, 1'b0, 1'b1, 6'd32, 256'd0}; end end
-            else if (ib_full) begin if (ieop) begin ib_we = 1'b1; ib_wdat = {1'b1, isop, 1'b1, 6'd32, 256'd0}; end end
-            else ib_we = 1'b1;
+            if (ib_drop) begin if (ieop && ib_inf) begin ib_we = 1'b1; ib_wdat = {1'b1, 1'b0, 1'b1, 6'd32, 256'd0}; end end
+            else if (ib_full) begin if (ieop && ib_inf && !isop) begin ib_we = 1'b1; ib_wdat = {1'b1, 1'b0, 1'b1, 6'd32, 256'd0}; end end
+            else if (isop || ib_inf) ib_we = 1'b1;
         end
     end
     // a frame is released only once its first four words (or its end) are in, so those words leave back to back: the parse
     // (launched by word 3) must be complete when the sop word, which runs through the fixed-length delay line D0, is processed
-    reg  [6:0]   ib_ne = 0; reg ib_we_eop_d = 0; reg ib_rdin = 0;                           // readable eop words; a frame is being released
+    reg  [6:0]   ib_ne = 0; reg ib_we_eop_d = 0, ib_we_eop_d2 = 0; reg ib_rdin = 0;                           // readable eop words; a frame is being released
     wire         q_v = (ib_cnt_rd != 7'd0) && (ib_rdin || ib_cnt_rd >= 7'd4 || ib_ne != 7'd0); wire q_err, q_sop, q_eop; wire [5:0] q_lb; wire [255:0] q_d;
     wire         ib_pop = adv && q_v;
     sdp_ram #(265, 6) r_ib (.clk(clk), .we(ib_we), .waddr(ib_w[5:0]), .wdata(ib_wdat), .raddr(ib_pop ? ib_r[5:0] + 6'd1 : ib_r[5:0]), .q({q_err, q_sop, q_eop, q_lb, q_d}));
@@ -390,11 +407,12 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
             if (ib_drop) begin if (ieop) ib_drop <= 1'b0; end
             else if (ib_full) begin c_ovf <= c_ovf + 32'd1; if (!ieop) ib_drop <= 1'b1; end
         end
-        if (ib_we) ib_w <= ib_w + 7'd1;
-        ib_wd <= ib_w;
+        if (ib_we) begin ib_w <= ib_w + 7'd1; ib_inf <= !ib_wdat[262]; end                     // written word: in frame until an eop
+        else if (iv && isop && !ieop && (ib_full || ib_drop)) ib_inf <= 1'b0;                 // a dropped frame leaves nothing behind
+        ib_wd <= ib_w; ib_wd2 <= ib_wd;
         if (ib_pop) ib_r <= ib_r + 7'd1;
-        ib_we_eop_d <= ib_we && ib_wdat[262];
-        ib_ne <= ib_ne + {6'd0, ib_we_eop_d} - {6'd0, ib_pop && q_eop};
+        ib_we_eop_d <= ib_we && ib_wdat[262]; ib_we_eop_d2 <= ib_we_eop_d;
+        ib_ne <= ib_ne + {6'd0, ib_we_eop_d2} - {6'd0, ib_pop && q_eop};
         if (ib_pop) ib_rdin <= !q_eop;
     end
     // ---------------- A: input register, parse of the first four words ----------------
@@ -642,9 +660,9 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire         icv_good = (tg[tg_r[2:0]] == fx_icv[fx_r[2:0]]);
     wire         bad = rg_fin && !icv_good;
     wire [SAW+11:0] sb = {rg_esp && rg_lastsw, rg_esp && !bad, fx_nh[fx_r[2:0]], fx_pad[fx_r[2:0]], rg_sa};
-    wire         inflight_full = ((fi_w - tg_r) >= 4'd6);                                 // ESP frames between E and R: the 8-entry frame rings must not wrap
-    always @(posedge clk) begin
-        en <= !afull && !gfull && !r_stall && !s_v && !inflight_full;
+    wire         fi_full = ((fi_w - fi_r) >= 4'd6);                                       // ESP frames whose GHASH is pending: the 8-entry frame rings must not wrap
+    always @(posedge clk) begin                                                            // (GHASH drains without en, so this cannot deadlock)
+        en <= !afull && !gfull && !r_stall && !s_v && !fi_full;
         if (r_free) rg_v <= s_v || g_fresh;
         if (s_to_r) begin rg_in <= s_in; rg_ctl <= s_ctl; end else if (g_to_r) begin rg_in <= g_in; rg_ctl <= g_ctl; end
         if (g_to_s) begin s_v <= 1'b1; s_in <= g_in; s_ctl <= g_ctl; end else if (s_to_r) s_v <= 1'b0;
@@ -680,10 +698,10 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire [OW-1:0] oq0, oq1;
     sdp_ram #(OW, 5) r_of0 (.clk(clk), .we(we0), .waddr(wa0), .wdata(wd0), .raddr(of_rn[0] ? of_r[5:1] : of_rn[5:1]), .q(oq0));
     sdp_ram #(OW, 5) r_of1 (.clk(clk), .we(we1), .waddr(wa1), .wdata(wd1), .raddr(of_rn[0] ? of_rn[5:1] : of_r[5:1]), .q(oq1));
-    reg  [6:0]   of_wd = 0;
-    wire [6:0]   of_cnt_rd = of_wd - of_r;
+    reg  [6:0]   of_wd = 0, of_wd2 = 0;                                                  // entries readable two cycles after the write (see gcm_tx)
+    wire [6:0]   of_cnt_rd = of_wd2 - of_r;
     always @(posedge clk) begin
-        of_w <= of_w + {6'd0, emit_hold} + {6'd0, emit_new}; of_wd <= of_w;
+        of_w <= of_w + {6'd0, emit_hold} + {6'd0, emit_new}; of_wd <= of_w; of_wd2 <= of_wd;
         if (r2_v) begin h_hv <= r2_ovalid && !r2_lastsw; h_hold <= r2_in; h_hsop <= r2_sop; h_holast <= r2_olast; h_holb <= r2_olb; h_hs <= r2_s; h_herr <= r2_err; end
         if (ov && ordy) of_r <= of_r + 7'd1;
     end

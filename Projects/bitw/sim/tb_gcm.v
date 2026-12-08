@@ -13,12 +13,27 @@ module tb_gcm;
                          .iv(iv), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id), .irdy(irdy),
                          .ic_esp(ic_esp), .ic_sa(ic_sa), .ic_p(ic_p), .ic_len(ic_len), .ic_nh(ic_nh), .ic_seq(ic_seq), .ic_spi(ic_spi), .ic_salt(ic_salt),
                          .ov(ov), .osop(osop), .oeop(oeop), .oerr(oerr), .olb(olb), .od(od), .ordy(ordy), .n_frames(nf), .n_esp(ne), .dbg(dbg));
-    always @(negedge clk) ordy = ($random & 3) != 0;
+    integer burst = 0, bcnt = 0; reg bphase = 1; integer ordy1 = 0; initial if (!$value$plusargs("ordy1=%d", ordy1)) ordy1 = 0;                                        // +burst=N: output blocked for N cycles, open for N cycles
+    always @(negedge clk) begin
+        if (burst != 0) begin bcnt = bcnt + 1; if (bcnt >= burst) begin bcnt = 0; bphase = !bphase; end end
+        ordy = ordy1 ? 1'b1 : (burst != 0) ? (bphase && (($random & 7) != 0)) : (($random & 3) != 0);
+    end
     function [127:0] bswap; input [127:0] x; integer i; begin for (i = 0; i < 16; i = i + 1) bswap[8*i +: 8] = x[8*(15-i) +: 8]; end endfunction
     // expectations: a queue of frames (bytes) in order
     localparam EBM = 20'hFFFFF, ELM = 10'h3FF;                                           // rings for the expectations
     reg [7:0] eb [0:EBM]; integer eb_w = 0, eb_r = 0; integer elen [0:ELM]; integer el_w = 0, el_r = 0;
     integer nerr = 0, nrecv = 0, rpos = 0; reg inf = 0;
+    // watchdog: frames pending but nothing leaves for 20000 cycles -> dump the engine state
+    integer idle = 0, maxif = 0;
+    always @(posedge clk) begin
+        if (((g.fi_w - g.tg_r) & 15) > maxif) maxif = (g.fi_w - g.tg_r) & 15;
+        if (ov && ordy) idle = 0; else if (el_r < el_w) idle = idle + 1;
+        if (idle == 20000) begin
+            $display("DEADLOCK: en %b s_v %b rg_v %b r_stall %b tag_ok %b tg_w %0d tg_r %0d fi_w %0d fi_r %0d pf_r %0d pf_st %0d gcnt %0d gw %0d gr %0d of_cnt %0d tok %0d afull %b gfull %b c_fl %b inflight %0d",
+                     g.en, g.s_v, g.rg_v, g.r_stall, g.tag_ok, g.tg_w, g.tg_r, g.fi_w, g.fi_r, g.pf_r, g.pf_st, g.gcnt, g.gw, g.gr, g.of_cnt, g.tok, g.afull, g.gfull, g.c_fl, g.fi_w - g.tg_r);
+            nerr = nerr + 1;
+        end
+    end
     integer ngap = 0;
     always @(posedge clk) if (inf && !ov) begin ngap = ngap + 1; if (ngap < 4) $display("t=%0t gap inside a frame at the output (the MAC cannot pause mid-frame)", $time); end
     always @(posedge clk) if (ov && ordy) begin
@@ -59,6 +74,7 @@ module tb_gcm;
         if (!$value$plusargs("rounds=%d", rounds)) rounds = 1;
         if (!$value$plusargs("gapp=%d", gapp)) gapp = 16;
         if (!$value$plusargs("ifg=%d", ifg)) ifg = 63;
+        if (!$value$plusargs("burst=%d", burst)) burst = 0;
         repeat (3) @(negedge clk);
         for (rd = 0; rd < rounds; rd = rd + 1) begin
             fd = $fopen("sim/vec_esp.txt", "r");
@@ -80,9 +96,12 @@ module tb_gcm;
             end
             $fclose(fd);
         end
+        begin : drain integer dw; for (dw = 0; dw < 30000 && (el_r < el_w || ov); dw = dw + 1) @(negedge clk); end
+        if (el_r < el_w) $display("STUCK: %0d frames pending; en %b s_v %b rg_v %b r_stall %b tag_ok %b tg_w %0d tg_r %0d fi_w %0d fi_r %0d pf_r %0d gcnt %0d of_w %0d of_r %0d of_wd %0d tok %0d rd_inframe %b afull %b gfull %b c_fl %b h_hv %b r2_v %b",
+                                   el_w - el_r, g.en, g.s_v, g.rg_v, g.r_stall, g.tag_ok, g.tg_w, g.tg_r, g.fi_w, g.fi_r, g.pf_r, g.gcnt, g.of_w, g.of_r, g.of_wd, g.tok, g.rd_inframe, g.afull, g.gfull, g.c_fl, g.h_hv, g.r2_v);
         repeat (400) @(negedge clk);
         $display("rounds %0d gap p %0d/256 ifg 0..%0d: frames sent %0d received %0d (esp %0d) errors %0d | stalls %0d ghash fifo %0d out fifo %0d", rounds, gapp, ifg, el_w, nrecv, ne, nerr, dbg[31:16], dbg[15:8], dbg[6:0]);
-        $display("mid-frame gaps %0d", ngap);
+        $display("mid-frame gaps %0d, max ESP frames in flight (E..R) %0d", ngap, maxif);
         if (nerr == 0 && nrecv == el_w && ngap == 0) $display("PASS"); else $display("FAIL");
         $finish;
     end

@@ -38,7 +38,7 @@ module aes256_pipe #(parameter SAW = 8) (
     initial for (k = 0; k < 16; k = k + 1) begin v[k] = 1'b0; sa[k] = {SAW{1'b0}}; st[k] = 128'd0; end
     genvar g;
     generate for (g = 0; g < 15; g = g + 1) begin : key
-        sdp_ram #(128, SAW) r (.clk(clk), .we(rk_we && rk_st == g), .waddr(rk_sa), .wdata(rk_d), .raddr(g == 0 ? isa : sa[g-1]), .q(rk[g]));
+        sdp_ram_re #(128, SAW) r (.clk(clk), .we(rk_we && rk_st == g), .waddr(rk_sa), .wdata(rk_d), .re(en), .raddr(g == 0 ? isa : sa[g-1]), .q(rk[g]));   // the key moves with the block
     end endgenerate
     always @(posedge clk) if (en) begin
         v[0] <= iv; sa[0] <= isa; st[0] <= ib;                                            // rk[0] arrives with it

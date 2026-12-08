@@ -163,9 +163,16 @@ ESP traffic); the planned 8-block scheme restores line rate.
   words (or its end) are in, so those words leave back to back and the header parse, launched by word 3, is always
   complete when the first word reaches the editing stage; the idle cycles the 40G MAC leaves inside frames otherwise
   race the fixed-length delay line.
-* Both engines hold at most six ESP frames between the keystream stage and the tag check (the per-frame rings have eight
-  entries); the pipeline enable, a register that acts one cycle late with a one-word skid, also stops on a nearly full
-  GHASH block FIFO or output FIFO.
+* Both engines hold at most six ESP frames whose GHASH is still pending (the per-frame rings have eight entries); the
+  pipeline enable, a register that acts one cycle late with a one-word skid, also stops on a nearly full GHASH block FIFO
+  or output FIFO. The GHASH drains without the enable, so the guard cannot deadlock.
+* Everything that moves with the pipeline enable is clocked by it, including the read side of the per-stage round-key
+  RAMs in the AES pipelines (a RAM that keeps following its address while the stages stand still hands the next stage the
+  key of the block behind after a stall). Frame constants switch exactly with the first word at the lane stage, because
+  the next frame's first word may already be in the stage before while the current frame's trailer words are generated.
+* FIFO entries become readable two cycles after their write: the look-ahead read of the entry behind the head may fall
+  into the cycle of its write, and a same-address read-during-write is undefined in the RAM block. The simulation model
+  returns X in that case (`-DRWCHECK`, the default in `sim/run.sh`).
 * Fragmented ESP cannot be decrypted inline (the ICV is in the last fragment): the peer's MTU or the TCP MSS must leave
   room for the ESP overhead.
 
