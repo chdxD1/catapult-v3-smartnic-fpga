@@ -34,7 +34,12 @@ flowchart LR
   `{len, dcp, rmac, rip, dmac, vni, pcp, vid, act}` (plus a flood-list index and a replicate flag) per frame per
   destination; the editor on the transmit side applies the action.
 * `fw_fifo` admits whole frames only (512 words free at sop) and hands a frame to the reader only when its last word is
-  in, so the streaming `tx_mac` never underruns. The FIFOs are held in reset until the receive side is aligned.
+  in, so the streaming `tx_mac` never underruns. The FIFOs are held in reset until the receive side is aligned. The
+  frame's descriptor travels in a second (token) FIFO written with the last word; the reader waits four cycles after a
+  token becomes visible before starting its frame, so the data words written before it are visible too, and the token
+  output is registered once on the way to the editor (the token is stable until its pop, so the cycle is free). Both
+  are plain show-ahead `dcfifo`s: show-ahead with `add_ram_output_register` misbehaved on hardware (frames were edited
+  with another frame's descriptor) although no simulation model shows a difference.
 * Frames with `err` (bad FCS on receive, failed ICV on decrypt) are transmitted with an inverted FCS so the far MAC
   drops them; nothing is silently rewritten.
 

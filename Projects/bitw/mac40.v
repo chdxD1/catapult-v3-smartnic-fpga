@@ -227,13 +227,13 @@ module fw_fifo #(parameter DEPTH = 8192) (
         if (sync_wclr[1] ^ sync_wclr[2]) begin nin <= 32'd0; ndrop <= 32'd0; end
     end
     wire [264:0] rq;
-    dcfifo #(.lpm_width(265), .lpm_numwords(DEPTH), .lpm_widthu(AW), .lpm_showahead("ON"), .add_ram_output_register("ON"), .intended_device_family("Arria 10"),
+    dcfifo #(.lpm_width(265), .lpm_numwords(DEPTH), .lpm_widthu(AW), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
              .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
     dfifo (.data({ierr, isop, ieop, ilb, id}), .wrreq(wr), .wrclk(wclk), .rdreq(ordy && ov), .rdclk(rclk), .q(rq), .rdempty(rempty), .wrfull(wfull),
            .wrusedw(wused), .aclr(aclr), .eccstatus(), .rdfull(), .rdusedw(), .wrempty());
     wire [198:0] tq;
     wire         inframe_pop = ordy && ov && oeop;
-    dcfifo #(.lpm_width(199), .lpm_numwords(1024), .lpm_widthu(10), .lpm_showahead("ON"), .add_ram_output_register("ON"), .intended_device_family("Arria 10"),
+    dcfifo #(.lpm_width(199), .lpm_numwords(1024), .lpm_widthu(10), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
              .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
     tfifo (.data(idesc), .wrreq(wr && ieop), .wrclk(wclk), .rdreq(inframe_pop), .rdclk(rclk), .q(tq), .rdempty(tempty), .wrfull(tfull),
            .aclr(aclr), .eccstatus(), .rdfull(), .rdusedw(), .wrempty(), .wrusedw());
@@ -252,7 +252,13 @@ module fw_fifo #(parameter DEPTH = 8192) (
     end
     assign ov = flush || (!arst_r && !rempty && !tempty && (inframe || tok_wait == 3'd0));
     assign {oerr, osop, oeop, olb, od} = flush ? {1'b1, 1'b0, 1'b1, 6'd32, 256'd0} : rq;
-    assign odesc = tq;
+    // The token is registered once: it is stable for four cycles before its frame starts (tok_wait) and until its pop, and the
+    // RAM read behind tq then no longer reaches the editor's descriptor registers directly (the path that missed timing).
+    // (dcfifo's add_ram_output_register in show-ahead mode was tried instead and misbehaved on hardware: frames were edited
+    // with another frame's descriptor.)
+    reg  [198:0] tq_r = 199'd0;
+    always @(posedge rclk) tq_r <= tq;
+    assign odesc = tq_r;
     assign n_out = nout;
     wire [12:0] wused13 = wused;
     assign dbg = {wused13, 3'd0, wfull, tfull, rempty, tempty, 4'd0, 4'd0, inframe, tok_wait};
