@@ -290,7 +290,7 @@ module bitw (
                  .n_punt(cl_punt[s]), .n_inject(cl_inject[s]), .n_flood(cl_flood[s]), .n_l2(fw_l2[s]), .n_l3(fw_l3[s]), .n_drop(fw_drop[s]), .n_dcp(fw_dcp[s]), .n_miss(fw_miss[s]),
                  .n_resp(fw_resp[s]), .n_rlim(fw_rlim[s]), .n_mirror(fw_mir[s]), .dbg(fw_dbg[s]));
         // mirror copies -> the fabric transmitter (side Q's TX clock)
-        fw_fifo fm (.wclk(rxclk[s][0]), .wclr(lctl[s][17]), .arst(!aligned[s] || xcvr_reset[s]), .iv(cv && en_m), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(desc_m),
+        fw_fifo #(.DEPTH(1024)) fm (.wclk(rxclk[s][0]), .wclr(lctl[s][17]), .arst(!aligned[s] || xcvr_reset[s]), .iv(cv && en_m), .isop(csop), .ieop(ceop), .ierr(cerr), .ilb(clb), .id(cd), .idesc(desc_m),
                     .n_in(m_in[s]), .n_drop(m_drop[s]), .n_level(),
                     .rclk(txclk[1][0]), .rclr(lctl[1][17]), .ov(mv[s]), .osop(msop[s]), .oeop(meop[s]), .oerr(merr[s]), .olb(mlb[s]), .od(md[s]), .odesc(mdesc[s]), .ordy(mrdy[s]), .n_out(), .dbg());
         if (s == 0) begin : hp

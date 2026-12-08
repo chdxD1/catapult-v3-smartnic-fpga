@@ -49,9 +49,10 @@ module aes256_pipe #(parameter SAW = 8) (
 endmodule
 
 // GF(2^128) multiply of GCM (the specification's bit order: bit 127 of the 128-bit number is the x^0 coefficient), three
-// pipeline stages: the nine 32x32 carry-less partial products of a two-level Karatsuba (registered), their recombination
-// to the 255-bit product (registered), the reduction by x^128 + x^7 + x^2 + x + 1.
-module gfmul3 (
+// pipeline stages after an operand register: the nine 32x32 carry-less partial products of a two-level Karatsuba
+// (registered), their recombination to the 255-bit product (registered), the reduction by x^128 + x^7 + x^2 + x + 1.
+// Latency 4 (the operand register keeps the group-selection logic in front of it out of the partial-product stage).
+module gfmul4 (
     input  wire         clk,
     input  wire         iv,
     input  wire [127:0] a, b,
@@ -60,7 +61,9 @@ module gfmul3 (
 );
     function [127:0] rev; input [127:0] x; integer i; begin for (i = 0; i < 128; i = i + 1) rev[i] = x[127-i]; end endfunction
     function [62:0] clm32; input [31:0] x, y; integer i; begin clm32 = 63'd0; for (i = 0; i < 32; i = i + 1) if (y[i]) clm32 = clm32 ^ ({31'd0, x} << i); end endfunction
-    wire [127:0] ar = rev(a), br = rev(b);
+    reg          v0 = 1'b0; reg [127:0] a0 = 128'd0, b0 = 128'd0;
+    always @(posedge clk) begin v0 <= iv; a0 <= a; b0 <= b; end
+    wire [127:0] ar = rev(a0), br = rev(b0);
     // operands of the nine partial products: for each 64-bit half pair (lo, hi, lo^hi) the three 32-bit pairs (lo, hi, lo^hi)
     wire [63:0]  xa [0:2]; wire [63:0] ya [0:2];
     assign xa[0] = ar[63:0]; assign xa[1] = ar[127:64]; assign xa[2] = ar[63:0] ^ ar[127:64];
@@ -70,7 +73,7 @@ module gfmul3 (
     integer h, k;
     initial for (h = 0; h < 3; h = h + 1) for (k = 0; k < 3; k = k + 1) z[h][k] = 63'd0;
     always @(posedge clk) begin
-        v1 <= iv;
+        v1 <= v0;
         for (h = 0; h < 3; h = h + 1) begin
             z[h][0] <= clm32(xa[h][31:0], ya[h][31:0]); z[h][1] <= clm32(xa[h][63:32], ya[h][63:32]); z[h][2] <= clm32(xa[h][31:0] ^ xa[h][63:32], ya[h][31:0] ^ ya[h][63:32]);
         end

@@ -187,7 +187,7 @@ endmodule
 // arst (write-clock domain, e.g. "lanes not aligned"): both FIFOs are cleared while it is high - the write clock is the
 // transceiver's recovered clock and the pointers are not trustworthy before lock - and a frame the read side was in the
 // middle of is terminated with one eop word flagged err, so the editor and MAC behind it finish instead of waiting forever.
-module fw_fifo (
+module fw_fifo #(parameter DEPTH = 8192) (
     input  wire         wclk, wclr, arst,
     input  wire         iv, isop, ieop, ierr,
     input  wire [5:0]   ilb,
@@ -206,13 +206,14 @@ module fw_fifo (
     // Whole-frame admission: a frame is written only when 512 words are free; its descriptor goes into the token FIFO with
     // the last word. The read side starts a frame only when its token is visible (a few cycles after it appears, so the
     // data words written before it are visible too) and pops the token with the frame's last word.
+    localparam  AW = $clog2(DEPTH);
     wire        wfull, tfull, rempty, tempty;
-    wire [12:0] wused;
+    wire [AW-1:0] wused;
     reg         drop = 1'b0;
     reg  [31:0] nin = 32'd0, ndrop = 32'd0, nout = 32'd0;
     reg  [2:0]  sync_wclr = 3'd0, sync_rclr = 3'd0;
     reg         room = 1'b0;                        // registered (one word of margin): the used-count compare is off the write path
-    always @(posedge wclk) room <= (wused < 13'd7679);
+    always @(posedge wclk) room <= (wused < DEPTH - 513);                            // whole-frame admission: 512 words free
     reg  [1:0]  arst_rs = 2'b11;                    // arst seen from the read clock
     always @(posedge rclk) arst_rs <= {arst_rs[0], arst};
     wire        arst_r = arst_rs[1];
@@ -226,7 +227,7 @@ module fw_fifo (
         if (sync_wclr[1] ^ sync_wclr[2]) begin nin <= 32'd0; ndrop <= 32'd0; end
     end
     wire [264:0] rq;
-    dcfifo #(.lpm_width(265), .lpm_numwords(8192), .lpm_widthu(13), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
+    dcfifo #(.lpm_width(265), .lpm_numwords(DEPTH), .lpm_widthu(AW), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
              .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
     dfifo (.data({ierr, isop, ieop, ilb, id}), .wrreq(wr), .wrclk(wclk), .rdreq(ordy && ov), .rdclk(rclk), .q(rq), .rdempty(rempty), .wrfull(wfull),
            .wrusedw(wused), .aclr(aclr), .eccstatus(), .rdfull(), .rdusedw(), .wrempty());
@@ -236,7 +237,7 @@ module fw_fifo (
              .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
     tfifo (.data(idesc), .wrreq(wr && ieop), .wrclk(wclk), .rdreq(inframe_pop), .rdclk(rclk), .q(tq), .rdempty(tempty), .wrfull(tfull),
            .aclr(aclr), .eccstatus(), .rdfull(), .rdusedw(), .wrempty(), .wrusedw());
-    assign n_in = nin; assign n_drop = ndrop; assign n_level = {19'd0, wused};
+    assign n_in = nin; assign n_drop = ndrop; assign n_level = {{(32-AW){1'b0}}, wused};
     reg  [2:0] tok_wait = 3'd4;                   // cycles to wait after a token becomes the head before starting its frame
     reg        inframe = 1'b0, flush = 1'b0;      // flush: terminate the frame being read when the FIFO is cleared under it
     always @(posedge rclk) begin
@@ -253,7 +254,8 @@ module fw_fifo (
     assign {oerr, osop, oeop, olb, od} = flush ? {1'b1, 1'b0, 1'b1, 6'd32, 256'd0} : rq;
     assign odesc = tq;
     assign n_out = nout;
-    assign dbg = {wused, 3'd0, wfull, tfull, rempty, tempty, 4'd0, 4'd0, inframe, tok_wait};
+    wire [12:0] wused13 = wused;
+    assign dbg = {wused13, 3'd0, wfull, tfull, rempty, tempty, 4'd0, 4'd0, inframe, tok_wait};
 endmodule
 
 // ---------------------------------------------------------------------------------------------------------------

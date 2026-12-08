@@ -37,7 +37,8 @@ clean() {
   for n in wl wl2 gw fh; do ip netns list | grep -q "^$n" && { sudo ip netns pids $n | xargs -r sudo kill 2>/dev/null; sudo ip netns del $n 2>/dev/null; } || true; done
   for v in v100 v200 ctl; do sudo ip link del $v 2>/dev/null || true; done
   if ip netns list | grep -q "^$FAR"; then
-    for v in gretap1 vx100 vx20001 fh0 brf100 brf20001 lo5 vrfF f100 f200; do ns $FAR ip link del $v 2>/dev/null || true; done
+    for v in gretap1 gretap6 vx100 vx20001 fh0 brf100 brf20001 lo5 vrfF f100 f200; do ns $FAR ip link del $v 2>/dev/null || true; done
+    ns $FAR ip xfrm state flush 2>/dev/null || true; ns $FAR ip xfrm policy flush 2>/dev/null || true
     ns $FAR ip addr flush dev $CX3 2>/dev/null || true
   else
     sudo ip netns add $FAR; sudo ip link set $CX3 netns $FAR

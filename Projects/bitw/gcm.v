@@ -193,16 +193,16 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire       issue = g_busy && (m_sel != 3'd0) && (!g_phase || (mv0 && !g_last));
     wire [127:0] x0 = (mv0 ? Ynew : Y) ^ gq[0][127:0], x1 = gq[1][127:0], x2 = gq[2][127:0], x3 = gq[3][127:0];
     wire [127:0] hp0 = hv[m_sel], hp1 = (m_sel >= 2) ? hv[m_sel - 1] : 128'd0, hp2 = (m_sel >= 3) ? hv[m_sel - 2] : 128'd0, hp3 = hv[1];
-    gfmul3 u0 (.clk(clk), .iv(issue), .a(x0), .b(hp0), .ov(mv0), .p(mp0));
-    gfmul3 u1 (.clk(clk), .iv(issue && m_sel >= 2), .a(x1), .b(hp1), .ov(mv1), .p(mp1));
-    gfmul3 u2 (.clk(clk), .iv(issue && m_sel >= 3), .a(x2), .b(hp2), .ov(mv2), .p(mp2));
-    gfmul3 u3 (.clk(clk), .iv(issue && m_sel == 4), .a(x3), .b(hp3), .ov(mv3), .p(mp3));
+    gfmul4 u0 (.clk(clk), .iv(issue), .a(x0), .b(hp0), .ov(mv0), .p(mp0));
+    gfmul4 u1 (.clk(clk), .iv(issue && m_sel >= 2), .a(x1), .b(hp1), .ov(mv1), .p(mp1));
+    gfmul4 u2 (.clk(clk), .iv(issue && m_sel >= 3), .a(x2), .b(hp2), .ov(mv2), .p(mp2));
+    gfmul4 u3 (.clk(clk), .iv(issue && m_sel == 4), .a(x3), .b(hp3), .ov(mv3), .p(mp3));
     reg  [127:0] tg [0:7]; reg [3:0] tg_w = 0, tg_r = 0;                                  // tag FIFO (per frame, in order)
     initial for (fk = 0; fk < 8; fk = fk + 1) tg[fk] = 0;
     reg  [31:0]  c_fr = 0, c_esp = 0, c_stall = 0;
     always @(posedge clk) begin
         gw <= gw + {5'd0, nblk}; gw_d <= gw; gw_d2 <= gw_d;
-        gr_wait <= issue ? 2'd2 : (gr_wait != 2'd0 ? gr_wait - 2'd1 : 2'd0);               // new address -> q next cycle -> register the cycle after
+        gr_wait <= issue ? 2'd3 : (gr_wait != 2'd0 ? gr_wait - 2'd1 : 2'd0);               // new address -> q next cycle -> register the cycle after; results after 4
         if (e_v && e_j0) begin fi_ej0[fi_w[2:0]] <= bswap(ks0); fi_sa[fi_w[2:0]] <= e_sa; fi_w <= fi_w + 4'd1; end
         // prefetch the key powers of the next frame-info entry (3 cycles per frame, frames are longer)
         case (pf_st)
@@ -553,17 +553,17 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire       issue = g_busy && (m_sel != 3'd0) && (!g_phase || (mv0 && !g_last));
     wire [127:0] x0 = (mv0 ? Ynew : Y) ^ gq[0][127:0], x1 = gq[1][127:0], x2 = gq[2][127:0], x3 = gq[3][127:0];
     wire [127:0] hp0 = hv[m_sel], hp1 = (m_sel >= 2) ? hv[m_sel - 1] : 128'd0, hp2 = (m_sel >= 3) ? hv[m_sel - 2] : 128'd0, hp3 = hv[1];
-    gfmul3 u0 (.clk(clk), .iv(issue), .a(x0), .b(hp0), .ov(mv0), .p(mp0));
-    gfmul3 u1 (.clk(clk), .iv(issue && m_sel >= 2), .a(x1), .b(hp1), .ov(mv1), .p(mp1));
-    gfmul3 u2 (.clk(clk), .iv(issue && m_sel >= 3), .a(x2), .b(hp2), .ov(mv2), .p(mp2));
-    gfmul3 u3 (.clk(clk), .iv(issue && m_sel == 4), .a(x3), .b(hp3), .ov(mv3), .p(mp3));
+    gfmul4 u0 (.clk(clk), .iv(issue), .a(x0), .b(hp0), .ov(mv0), .p(mp0));
+    gfmul4 u1 (.clk(clk), .iv(issue && m_sel >= 2), .a(x1), .b(hp1), .ov(mv1), .p(mp1));
+    gfmul4 u2 (.clk(clk), .iv(issue && m_sel >= 3), .a(x2), .b(hp2), .ov(mv2), .p(mp2));
+    gfmul4 u3 (.clk(clk), .iv(issue && m_sel == 4), .a(x3), .b(hp3), .ov(mv3), .p(mp3));
     reg  [127:0] tg [0:7]; reg [3:0] tg_w = 0, tg_r = 0;
     initial for (fk = 0; fk < 8; fk = fk + 1) tg[fk] = 0;
     reg  [31:0]  c_fr = 0, c_esp = 0, c_bad = 0, c_stall = 0;
     wire e_esp = e_ctl[CTW-49];
     always @(posedge clk) begin
         gw <= gw + {5'd0, nblk}; gw_d <= gw; gw_d2 <= gw_d;
-        gr_wait <= issue ? 2'd2 : (gr_wait != 2'd0 ? gr_wait - 2'd1 : 2'd0);               // new address -> q next cycle -> register the cycle after
+        gr_wait <= issue ? 2'd3 : (gr_wait != 2'd0 ? gr_wait - 2'd1 : 2'd0);               // new address -> q next cycle -> register the cycle after; results after 4
         if (e_v && e_j0) begin fi_ej0[fi_w[2:0]] <= bswap(ks0); fi_sa[fi_w[2:0]] <= e_sa; fi_w <= fi_w + 4'd1; end
         if (e_v) begin
             if (e_icv0 || e_icv1) fr_icv <= icv_acc;
