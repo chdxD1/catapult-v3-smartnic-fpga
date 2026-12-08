@@ -158,6 +158,17 @@ Keys are expanded on the host (`aesgcm.py`); the sequence number advances in the
 current GHASH scheduler issues groups of four blocks every fourth cycle (one block per cycle, about half of line rate for
 ESP traffic); the planned 8-block scheme restores line rate.
 
+* The decrypt engine never stalls the receive MAC: an elastic buffer absorbs the words while the pipeline is held, and a
+  word that finds it full drops the rest of its frame (counted). The buffer releases a frame only once its first four
+  words (or its end) are in, so those words leave back to back and the header parse, launched by word 3, is always
+  complete when the first word reaches the editing stage; the idle cycles the 40G MAC leaves inside frames otherwise
+  race the fixed-length delay line.
+* Both engines hold at most six ESP frames between the keystream stage and the tag check (the per-frame rings have eight
+  entries); the pipeline enable, a register that acts one cycle late with a one-word skid, also stops on a nearly full
+  GHASH block FIFO or output FIFO.
+* Fragmented ESP cannot be decrypted inline (the ICV is in the last fragment): the peer's MTU or the TCP MSS must leave
+  room for the ESP overhead.
+
 ## 9. Feedback to the control plane
 
 ```mermaid

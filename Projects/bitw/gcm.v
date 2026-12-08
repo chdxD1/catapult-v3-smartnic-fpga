@@ -239,8 +239,9 @@ module gcm_tx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire         h_emit  = rg_v && !r_stall;                                             // R moves on this cycle
     wire         r_free  = !rg_v || h_emit;
     wire         s_to_r  = r_free && s_v, g_to_r = r_free && !s_v && g_fresh, g_to_s = g_fresh && !g_to_r;
+    wire         inflight_full = ((fi_w - tg_r) >= 4'd6);                                 // ESP frames between E and R: the 8-entry frame rings must not wrap
     always @(posedge clk) begin
-        en <= !afull && !gfull && !r_stall && !s_v;
+        en <= !afull && !gfull && !r_stall && !s_v && !inflight_full;
         if (r_free) rg_v <= s_v || g_fresh;
         if (s_to_r) begin rg_in <= s_in; rg_ctl <= s_ctl; end else if (g_to_r) begin rg_in <= g_in; rg_ctl <= g_ctl; end
         if (g_to_s) begin s_v <= 1'b1; s_in <= g_in; s_ctl <= g_ctl; end else if (s_to_r) s_v <= 1'b0;
@@ -378,7 +379,10 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
             else ib_we = 1'b1;
         end
     end
-    wire         q_v = (ib_cnt_rd != 7'd0); wire q_err, q_sop, q_eop; wire [5:0] q_lb; wire [255:0] q_d;
+    // a frame is released only once its first four words (or its end) are in, so those words leave back to back: the parse
+    // (launched by word 3) must be complete when the sop word, which runs through the fixed-length delay line D0, is processed
+    reg  [6:0]   ib_ne = 0; reg ib_we_eop_d = 0; reg ib_rdin = 0;                           // readable eop words; a frame is being released
+    wire         q_v = (ib_cnt_rd != 7'd0) && (ib_rdin || ib_cnt_rd >= 7'd4 || ib_ne != 7'd0); wire q_err, q_sop, q_eop; wire [5:0] q_lb; wire [255:0] q_d;
     wire         ib_pop = adv && q_v;
     sdp_ram #(265, 6) r_ib (.clk(clk), .we(ib_we), .waddr(ib_w[5:0]), .wdata(ib_wdat), .raddr(ib_pop ? ib_r[5:0] + 6'd1 : ib_r[5:0]), .q({q_err, q_sop, q_eop, q_lb, q_d}));
     always @(posedge clk) begin
@@ -389,6 +393,9 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
         if (ib_we) ib_w <= ib_w + 7'd1;
         ib_wd <= ib_w;
         if (ib_pop) ib_r <= ib_r + 7'd1;
+        ib_we_eop_d <= ib_we && ib_wdat[262];
+        ib_ne <= ib_ne + {6'd0, ib_we_eop_d} - {6'd0, ib_pop && q_eop};
+        if (ib_pop) ib_rdin <= !q_eop;
     end
     // ---------------- A: input register, parse of the first four words ----------------
     reg          a_v = 0, a_sop = 0, a_eop = 0, a_err = 0; reg [5:0] a_lb = 0; reg [255:0] a_d = 0;
@@ -635,8 +642,9 @@ module gcm_rx #(parameter SAW = 8, D1 = 17, D2 = 16) (
     wire         icv_good = (tg[tg_r[2:0]] == fx_icv[fx_r[2:0]]);
     wire         bad = rg_fin && !icv_good;
     wire [SAW+11:0] sb = {rg_esp && rg_lastsw, rg_esp && !bad, fx_nh[fx_r[2:0]], fx_pad[fx_r[2:0]], rg_sa};
+    wire         inflight_full = ((fi_w - tg_r) >= 4'd6);                                 // ESP frames between E and R: the 8-entry frame rings must not wrap
     always @(posedge clk) begin
-        en <= !afull && !gfull && !r_stall && !s_v;
+        en <= !afull && !gfull && !r_stall && !s_v && !inflight_full;
         if (r_free) rg_v <= s_v || g_fresh;
         if (s_to_r) begin rg_in <= s_in; rg_ctl <= s_ctl; end else if (g_to_r) begin rg_in <= g_in; rg_ctl <= g_ctl; end
         if (g_to_s) begin s_v <= 1'b1; s_in <= g_in; s_ctl <= g_ctl; end else if (s_to_r) s_v <= 1'b0;

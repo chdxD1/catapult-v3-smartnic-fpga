@@ -298,6 +298,11 @@ iperf() {
   if ns wl2 ping -c 4 -i 0.2 -W 1 10.5.5.5 >/dev/null 2>&1; then echo "OK    wl2 -> 10.5.5.5 through ESP"; else echo "FAIL  wl2 -> 10.5.5.5 through ESP"; fi
   e1=$(sudo $B --side q | sed -n 's/.*encrypted \([0-9]*\).*/\1/p' | head -1); d1=$(sudo $B --side q | sed -n 's/.*decrypted \([0-9]*\).*/\1/p' | head -1)
   echo "      card: encrypted +$((e1 - e0)) decrypted +$((d1 - d0)); far xfrm:"; ns $FAR ip -s xfrm state | grep -E "spi|lifetime current|replay-window" | head -8 | sed 's/^/      /'
+  # 100k replies through the decryption engine: no loss and no bad ICV (a 1e-4 loss would be invisible to the pings above)
+  b0=$(sudo $B --side q | sed -n 's/.*bad ICV \([0-9]*\).*/\1/p' | head -1)
+  fl=$(ns wl2 ping -q -f -c 100000 -s 64 10.5.5.5 2>/dev/null | awk '/transmitted/{print $4}')
+  b1=$(sudo $B --side q | sed -n 's/.*bad ICV \([0-9]*\).*/\1/p' | head -1)
+  if [ "${fl:-0}" = 100000 ] && [ "$((b1 - b0))" = 0 ]; then echo "OK    ESP flood: 100000 replies received, bad ICV +0"; else echo "FAIL  ESP flood: ${fl:-?}/100000 replies, bad ICV +$((b1 - b0))"; fi
   (ns $FAR iperf3 -s -1 >/dev/null 2>&1 &); sleep 1; echo "--- TCP ESP: wl2 -> 10.5.5.5"; ns wl2 iperf3 -c 10.5.5.5 -t 4 2>&1 | grep -E "receiver" || echo "iperf failed"
   echo "--- mirror"
   local mc mr
