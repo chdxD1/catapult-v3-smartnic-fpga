@@ -47,7 +47,8 @@ module tb_gcmd;
         end
         // byte mismatches are collected per frame and only count when the frame turns out not to have been cut by an
         // overflow (the words before the terminator of a cut frame were processed with a wrong length)
-        begin : chk integer k; reg cutw; cutw = oeop && oerr && el_r < el_w && (rpos + olb != elen[el_r & ELM]) && (ovf_used < novf);
+        // a cut frame ends with the zero terminator word (lb 32, err); when it replaces a full last word the length still matches
+        begin : chk integer k; reg cutw; cutw = oeop && oerr && el_r < el_w && (ovf_used < novf) && ((rpos + olb != elen[el_r & ELM]) || (olb == 6'd32 && od == 256'd0));
         for (k = 0; k < 32; k = k + 1) if (!oeop || k < olb) begin
             if (eb_r < eb_w && od[8*k +: 8] !== eb[eb_r & EBM]) begin if (fm_n < 11) begin fm_pos[fm_n] = rpos; fm_got[fm_n] = od[8*k +: 8]; fm_exp[fm_n] = eb[eb_r & EBM]; end fm_n = fm_n + 1; end
             eb_r = eb_r + 1; rpos = rpos + 1;
@@ -60,7 +61,7 @@ module tb_gcmd;
         if (dbg_sop && oeop) $display("t=%0t out frame %0d ends: len %0d err %b sb_esp %b sb_ok %b | exp #%0d len %0d; ovf %0d", $time, nrecv, rpos, oerr, sb_esp, sb_ok, el_r, elen[el_r & ELM], novf);
         if (oeop) begin
             if (el_r < el_w) begin
-                if (oerr && rpos != elen[el_r & ELM] && ovf_used < novf) begin ncut = ncut + 1; ovf_used = ovf_used + 1; end   // cut by an overflow
+                if (oerr && ovf_used < novf && (rpos != elen[el_r & ELM] || (olb == 6'd32 && od == 256'd0))) begin ncut = ncut + 1; ovf_used = ovf_used + 1; end   // cut by an overflow
                 else begin
                     if (rpos != elen[el_r & ELM]) begin nerr = nerr + 1; if (nerr < 12) $display("frame %0d: length %0d exp %0d", nrecv, rpos, elen[el_r & ELM]); end
                     if (sb_esp !== eesp[el_r & ELM] || (eesp[el_r & ELM] && (sb_ok !== eok[el_r & ELM] || oerr !== !eok[el_r & ELM] || (eok[el_r & ELM] && (sb_nh !== enh[el_r & ELM] || sb_pad !== epad[el_r & ELM] || sb_sa !== esa[el_r & ELM])))) || (!eesp[el_r & ELM] && oerr))
