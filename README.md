@@ -1,3 +1,8 @@
+> [!CAUTION]
+> This is very much a hobby project to find out how far AI gets with a used FPGA card off eBay, building network features that I am interested in. It is not easily re-usable but you can just take it as a blueprint and try around with if.
+>
+> I also show how to bring up the CX-4 <> FPGA link and achieve a full end to end packet flow without any bells and whistels with it.
+
 ## Project overview
 This repository builds on [tow3rs/catapult-v3-smartnic-re](https://github.com/tow3rs/catapult-v3-smartnic-re), which documents the Microsoft Catapult v3 SmartNICs (pinouts, BOM, datasheets, first Quartus projects). Everything about the board itself is there and is not repeated here.
 
