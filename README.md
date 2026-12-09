@@ -1,5 +1,5 @@
 > [!CAUTION]
-> This is very much a hobby project to find out how far AI gets with a used FPGA card off eBay, building network features that I am interested in. It is not easily re-usable but you can just take it as a blueprint and try around with if.
+> This is very much a hobby project to find out how far AI gets with a used FPGA card off eBay, building network features that I am interested in. It is not easily re-usable but you can just take it as a blueprint and try around.
 >
 > I also show how to bring up the CX-4 <> FPGA link and achieve a full end to end packet flow without any bells and whistels with it.
 
