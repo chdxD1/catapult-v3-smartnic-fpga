@@ -52,7 +52,7 @@ flowchart LR
   RT4 & RT6 --> LPM[longest match] --> NH[next-hop table<br/>local / remote / punt / drop / self] --> VTEP[VTEP table<br/>IP, underlay MAC]
   MAC --> VTEP
   P0 --> ACL[mirror / encrypt ACL<br/>16 value-mask rules]
-  VTEP & ACL --> DEC[decision -> descriptors x / h / m] --> RF[(result FIFO)]
+  VTEP & ACL --> DEC["decision -> descriptors x / h / m"] --> RF[(result FIFO)]
   P0 -. "frame words, 31-cycle delay line" .-> OUT[output: words + descriptors]
   RF --> OUT
 ```
@@ -68,8 +68,8 @@ flowchart LR
     w1[VLAN tag V from the workload] --> l2{dst MAC?}
     l2 -- "remote MAC (type-2)" --> enc[act 5: strip tag,<br/>VXLAN encap to its VTEP, L2VNI]
     l2 -- "gateway MAC + IP" --> rt{route in the VLAN's VRF}
-    rt -- "next hop local" --> r7[act 7: MAC rewrite, TTL-1,<br/>checksum, tag of the target VLAN -> hairpin]
-    rt -- "next hop remote" --> r8[act 8: MAC rewrite -> encap<br/>into the L3VNI, dst = router MAC]
+    rt -- "next hop local" --> r7["act 7: MAC rewrite, TTL-1,<br/>checksum, tag of the target VLAN -> hairpin"]
+    rt -- "next hop remote" --> r8["act 8: MAC rewrite -> encap<br/>into the L3VNI, dst = router MAC"]
     rt -- "SVI itself / unresolved" --> punt
     l2 -- "local MAC" --> hp[act 0: hairpin back to the NIC]
     l2 -- "broadcast / unknown" --> bum[flood: act 5 with the<br/>replicate flag + punt copy]
@@ -96,7 +96,7 @@ flowchart LR
   fwdN2 -->|no inner tag: underlay| ffN[(fw_fifo x)] --> fab[fabric]
   fab2[fabric: non-VXLAN or raw punt] --> fwdQ[fwd Q: act 3] --> ffQ[(fw_fifo x)] --> editN
   lim[token bucket per side<br/>punt rate limit] -.-> fwdN & fwdQ
-  vf[SR-IOV control VF<br/>e-switch: VLAN 4000 <-> VF] -.-> nic
+  vf["SR-IOV control VF<br/>e-switch: VLAN 4000 <-> VF"] -.-> nic
 ```
 
 The host side of the control VLAN is a VF of the ConnectX-4 Lx in switchdev mode (`sriov.sh`); the PF carries the
@@ -119,7 +119,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  req[ARP request for the SVI IPv4<br/>or NS for an address with a 'self' route] --> fwdN[fwd N: target looked up<br/>instead of the destination; act 10] --> hp[(hairpin FIFO)]
+  req["ARP request for the SVI IPv4<br/>or NS for an address with a 'self' route"] --> fwdN["fwd N: target looked up<br/>instead of the destination; act 10"] --> hp[(hairpin FIFO)]
   hp --> edit[frame_edit N: build the reply<br/>ARP reply / NA with checksum] --> wl[workload]
 ```
 
@@ -129,10 +129,10 @@ Nothing is punted or flooded for an answered request; DAD solicitations (source 
 
 ```mermaid
 flowchart LR
-  any[frame on either side] --> acl[ACL hit, action mirror:<br/>session s] --> m[(mirror FIFO of that side)]
+  any[frame on either side] --> acl["ACL hit, action mirror:<br/>session s"] --> m[(mirror FIFO of that side)]
   m --> arbQ[fw_arb Q, behind the main traffic] --> edit[frame_edit Q act 11]
-  sess[(session table<br/>VTEP, L3VNI, router MAC,<br/>GRE src/dst v4 or v6, optional SA)] --> edit
-  edit --> out["VXLAN(mirror L3VNI) + Eth(router MAC)<br/>+ IPv4 or IPv6 + [ESP] + GRE 0x6558 + frame"] --> fab[fabric] --> col[collector: gretap / ip6gretap<br/>(xfrm decrypt if ESP)]
+  sess[("session table<br/>VTEP, L3VNI, router MAC,<br/>GRE src/dst v4 or v6, optional SA")] --> edit
+  edit --> out["VXLAN(mirror L3VNI) + Eth(router MAC)<br/>+ IPv4 or IPv6 + [ESP] + GRE 0x6558 + frame"] --> fab[fabric] --> col["collector: gretap / ip6gretap<br/>(xfrm decrypt if ESP)"]
 ```
 
 The mirrored copy is the frame as received (the inner frame for VXLAN arrivals); the main copy is unaffected. `evpnd`
@@ -154,7 +154,7 @@ flowchart LR
   end
   subgraph dec["decrypt (fabric receive)"]
     rxm[rx_mac] --> grx[gcm_rx: parse VXLAN + inner IP + ESP,<br/>SA by SPI, decrypt, strip ICV,<br/>verdict with the last word] --> fwdQ[fwd Q: act 6/7/9 with pop fields] --> editN[frame_edit N: remove ESP header<br/>and trailer, restore protocol] --> wl[workload]
-    grx -- "bad ICV" --> err[err flag -> dropped at the transmitter]
+    grx -- "bad ICV" --> err["err flag -> dropped at the transmitter"]
   end
   sa[(SA table: 15 round keys,<br/>salt/SPI/seq, H^1..H^8)] -.-> gtx & grx
 ```
@@ -194,7 +194,7 @@ the next one. (The first version issued groups of four, one block per cycle, abo
 ```mermaid
 flowchart LR
   src[every workload frame: source MAC + IP looked up] --> act[activity bitmaps<br/>MAC slots, /32 and /128 slots] --> host[evpnd: refresh FDB entries<br/>and neighbours the hardware keeps busy]
-  src --> learn[learn FIFO: unknown or<br/>moved source MACs] --> host2[evpnd: dynamic FDB entries<br/>-> FRR advertises type-2]
+  src --> learn[learn FIFO: unknown or<br/>moved source MACs] --> host2["evpnd: dynamic FDB entries<br/>-> FRR advertises type-2"]
   cnt[per-stage counters, PAUSE, FIFO levels] --> tool[bitw.py status]
 ```
 
@@ -203,7 +203,7 @@ flowchart LR
 ```mermaid
 flowchart LR
   far[fabric partner sends PAUSE] --> qmac[rx_mac Q terminates it] --> qtx[tx_mac Q stalls frame starts]
-  qtx -.-> ffN[(fw_fifo N->Q fills)]
+  qtx -.-> ffN[("fw_fifo N->Q fills")]
   ffN -- "level above threshold" --> ntx[tx_mac N sends PAUSE to the host NIC]
-  ntx --> nic[host NIC throttles<br/>(ethtool -a: rx on)]
+  ntx --> nic["host NIC throttles<br/>(ethtool -a: rx on)"]
 ```
