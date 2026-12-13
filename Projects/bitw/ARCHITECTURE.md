@@ -5,6 +5,12 @@ eop, err, lb (bytes in the last word), data`); where a stream carries a per-fram
 stream. The NIC side runs on the recovered clocks of the 4 x 12.89 Gb/s lanes to the ConnectX-4 Lx (201 MHz), the fabric
 side on the 4 x 10.3125 Gb/s QSFP lanes (161 MHz). Store-and-forward FIFOs cross between them.
 
+The source files are the detailed reference: every file starts with a header that places it in the data path and
+states the stream conventions, and every module header describes its pipeline stages, latencies, back-pressure, the
+table and descriptor layouts it depends on (with bit positions) and its counters. Start with `bitw.v` (top level,
+register bits), then `fwd.v` (descriptor and table layouts), `edit.v` (what each action does to a frame), `mac40.v`
+(MAC layer and the frame FIFOs) and `gcm.v` (ESP engines).
+
 ## 1. The two sides
 
 ```mermaid
