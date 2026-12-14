@@ -8,6 +8,7 @@ Run on the host that has the card in a PCIe slot and the on-board FT232H on USB.
 | `program.sh <sof>` | SOF -> SVF, quiesce the driver, remove the PCIe device, load over JTAG with OpenOCD, rescan |
 | `killbuild.sh` | stop a running compile |
 | `pcie_regs.py` | BAR0 register access without a driver (`pcie_leds`) |
+| `ddr4.py` | DDR4 status, recalibration, pattern test, self-test, random-write benchmark, peek/poke (`ddr4`) |
 | `telemetry.py` | I2C bus 2 sensors (TMP411, LM25066, MP2958), bus 1 retimer/QSFP, die temperature (`telemetry`) |
 | `qsfp40.py` | hard 10GBASE-R PCS test on the QSFP lanes (`qsfp40`) |
 | `qsfp40am.py` | soft 40GBASE-R PCS: locks, markers, captures, software PCS decode; retimer rate (`qsfp40am`, `nic40am`) |

@@ -1,0 +1,362 @@
+# Catapult v3 Longs Peak (Microsoft FPGA 1768) - ddr4
+# Pins and board settings from tow3rs/catapult-v3-smartnic-re (Projects/LEDs, Projects/DDR4).
+# Device: speed grade 2 is required, the hard memory controller runs at 533 MHz for DDR4-2133 and a speed grade 3 part
+# is limited to 467 MHz. Quartus lists the card's own part number 10AXF40AA as 10AX115, F40, speed grade 2, but the
+# EMIF IP does not know its speed grade and falls back to grade 1 timing figures; 10AX115N2F40E2SG is the same device
+# with a part number the IP analyses correctly.
+set_global_assignment -name FAMILY "Arria 10"
+set_global_assignment -name DEVICE 10AX115N2F40E2SG
+set_global_assignment -name TOP_LEVEL_ENTITY ddr4
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_global_assignment -name NUM_PARALLEL_PROCESSORS ALL
+set_global_assignment -name MIN_CORE_JUNCTION_TEMP 0
+set_global_assignment -name MAX_CORE_JUNCTION_TEMP 100
+set_global_assignment -name ERROR_CHECK_FREQUENCY_DIVISOR 2
+set_global_assignment -name AUTO_RESERVE_CLKUSR_FOR_CALIBRATION OFF
+set_global_assignment -name ENABLE_OCT_DONE OFF
+set_global_assignment -name STRATIXV_CONFIGURATION_SCHEME "ACTIVE SERIAL X4"
+set_global_assignment -name USE_CONFIGURATION_DEVICE ON
+set_global_assignment -name CRC_ERROR_OPEN_DRAIN ON
+set_global_assignment -name RESERVE_DATA0_AFTER_CONFIGURATION "USE AS REGULAR IO"
+set_global_assignment -name ACTIVE_SERIAL_CLOCK FREQ_100MHZ
+set_global_assignment -name ENABLE_CONFIGURATION_PINS OFF
+set_global_assignment -name ENABLE_BOOT_SEL_PIN OFF
+set_global_assignment -name RESERVE_ALL_UNUSED_PINS_WEAK_PULLUP "AS INPUT TRI-STATED"
+set_global_assignment -name POWER_PRESET_COOLING_SOLUTION "23 MM HEAT SINK WITH 200 LFPM AIRFLOW"
+set_global_assignment -name POWER_BOARD_THERMAL_MODEL "NONE (CONSERVATIVE)"
+set_global_assignment -name OUTPUT_IO_TIMING_NEAR_END_VMEAS "HALF VCCIO" -rise
+set_global_assignment -name OUTPUT_IO_TIMING_NEAR_END_VMEAS "HALF VCCIO" -fall
+set_global_assignment -name OUTPUT_IO_TIMING_FAR_END_VMEAS "HALF SIGNAL SWING" -rise
+set_global_assignment -name OUTPUT_IO_TIMING_FAR_END_VMEAS "HALF SIGNAL SWING" -fall
+
+set_global_assignment -name VERILOG_FILE ddr4.v
+set_global_assignment -name VERILOG_FILE ddrtest.v
+# the EMIF constraints in the Platform Designer system create the memory clocks; ddr4.sdc refers to them
+set_global_assignment -name QSYS_FILE ddr4_sys.qsys
+set_global_assignment -name SDC_FILE ddr4.sdc
+
+# 100 MHz oscillator U59
+set_location_assignment PIN_AP20 -to clk_u59
+set_instance_assignment -name IO_STANDARD "1.8 V" -to clk_u59
+
+# LEDs D2..D10 (PCIe board numbering per the RE repo)
+set_location_assignment PIN_AM17 -to leds[0]
+set_location_assignment PIN_AH18 -to leds[1]
+set_location_assignment PIN_AJ18 -to leds[2]
+set_location_assignment PIN_AH17 -to leds[3]
+set_location_assignment PIN_AJ16 -to leds[4]
+set_location_assignment PIN_AK17 -to leds[5]
+set_location_assignment PIN_AK16 -to leds[6]
+set_location_assignment PIN_AK18 -to leds[7]
+set_location_assignment PIN_AL18 -to leds[8]
+set_instance_assignment -name IO_STANDARD "1.8 V" -to leds[*]
+
+set_global_assignment -name PARTITION_NETLIST_TYPE SOURCE -section_id Top
+set_global_assignment -name PARTITION_FITTER_PRESERVATION_LEVEL PLACEMENT -section_id Top
+set_global_assignment -name PARTITION_COLOR 16764057 -section_id Top
+set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
+
+# PCIe interface #1 (edge lanes 1-4 used), refclk from U56, PERST from the slot
+set_location_assignment PIN_AN29 -to clk_pcie1
+set_location_assignment PIN_AN28 -to "clk_pcie1(n)"
+set_instance_assignment -name IO_STANDARD LVDS -to clk_pcie1
+set_location_assignment PIN_AW16 -to pcie1_perstn
+set_instance_assignment -name IO_STANDARD "1.8 V" -to pcie1_perstn
+set_location_assignment PIN_AN33 -to pcie1_rx[0]
+set_location_assignment PIN_AN32 -to "pcie1_rx[0](n)"
+set_location_assignment PIN_AM31 -to pcie1_rx[1]
+set_location_assignment PIN_AM30 -to "pcie1_rx[1](n)"
+set_location_assignment PIN_AM35 -to pcie1_rx[2]
+set_location_assignment PIN_AM34 -to "pcie1_rx[2](n)"
+set_location_assignment PIN_AL33 -to pcie1_rx[3]
+set_location_assignment PIN_AL32 -to "pcie1_rx[3](n)"
+set_location_assignment PIN_AU37 -to pcie1_tx[0]
+set_location_assignment PIN_AU36 -to "pcie1_tx[0](n)"
+set_location_assignment PIN_AT35 -to pcie1_tx[1]
+set_location_assignment PIN_AT34 -to "pcie1_tx[1](n)"
+set_location_assignment PIN_AT39 -to pcie1_tx[2]
+set_location_assignment PIN_AT38 -to "pcie1_tx[2](n)"
+set_location_assignment PIN_AR37 -to pcie1_tx[3]
+set_location_assignment PIN_AR36 -to "pcie1_tx[3](n)"
+set_instance_assignment -name IO_STANDARD "HIGH SPEED DIFFERENTIAL I/O" -to pcie1_rx[*]
+set_instance_assignment -name IO_STANDARD "HIGH SPEED DIFFERENTIAL I/O" -to pcie1_tx[*]
+
+# I2C bus 2 (TMP411 0x4C, LM25066 0x42, MP2958 0x40, PCA9535 0x27, M24128 0x51, 9DBV0441 0x6D, NIC)
+set_location_assignment PIN_K21 -to sda_ch2
+set_location_assignment PIN_J23 -to scl_ch2
+set_instance_assignment -name IO_STANDARD "1.8 V" -to sda_ch2
+set_instance_assignment -name IO_STANDARD "1.8 V" -to scl_ch2
+set_instance_assignment -name SLEW_RATE 0 -to sda_ch2
+set_instance_assignment -name SLEW_RATE 0 -to scl_ch2
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to sda_ch2
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to scl_ch2
+
+# DDR4 pins from the reference project (Projects/DDR4/DDR4_Dual). I/O standards and termination of the memory pins
+# come from the EMIF IP (its .qip), only the locations are given here.
+# DDR4 top side: reference clock Y4 (266.667 MHz, LVDS)
+set_location_assignment PIN_J3 -to clk_y4
+set_location_assignment PIN_K3 -to "clk_y4(n)"
+set_instance_assignment -name IO_STANDARD LVDS -to clk_y4
+set_location_assignment PIN_N8 -to ddr_top_ck
+set_location_assignment PIN_M9 -to ddr_top_ck_n
+set_location_assignment PIN_P9 -to ddr_top_cke
+set_location_assignment PIN_P11 -to ddr_top_cs_n
+set_location_assignment PIN_R11 -to ddr_top_act_n
+set_location_assignment PIN_L5 -to ddr_top_a[0]
+set_location_assignment PIN_M5 -to ddr_top_a[1]
+set_location_assignment PIN_L4 -to ddr_top_a[2]
+set_location_assignment PIN_M4 -to ddr_top_a[3]
+set_location_assignment PIN_M6 -to ddr_top_a[4]
+set_location_assignment PIN_M7 -to ddr_top_a[5]
+set_location_assignment PIN_K7 -to ddr_top_a[6]
+set_location_assignment PIN_L7 -to ddr_top_a[7]
+set_location_assignment PIN_K5 -to ddr_top_a[8]
+set_location_assignment PIN_K6 -to ddr_top_a[9]
+set_location_assignment PIN_N6 -to ddr_top_a[10]
+set_location_assignment PIN_N7 -to ddr_top_a[11]
+set_location_assignment PIN_L3 -to ddr_top_a[12]
+set_location_assignment PIN_K1 -to ddr_top_a[13]
+set_location_assignment PIN_K2 -to ddr_top_a[14]
+set_location_assignment PIN_H3 -to ddr_top_a[15]
+set_location_assignment PIN_H4 -to ddr_top_a[16]
+set_location_assignment PIN_J1 -to ddr_top_ba[0]
+set_location_assignment PIN_J4 -to ddr_top_ba[1]
+set_location_assignment PIN_J5 -to ddr_top_bg
+set_location_assignment PIN_P10 -to ddr_top_par
+set_location_assignment PIN_E5 -to ddr_top_alert_n
+set_location_assignment PIN_P8 -to ddr_top_odt
+set_location_assignment PIN_L9 -to ddr_top_reset_n
+set_location_assignment PIN_D4 -to ddr_top_dqs[0]
+set_location_assignment PIN_B6 -to ddr_top_dqs[1]
+set_location_assignment PIN_E3 -to ddr_top_dqs[2]
+set_location_assignment PIN_G5 -to ddr_top_dqs[3]
+set_location_assignment PIN_M10 -to ddr_top_dqs[4]
+set_location_assignment PIN_N1 -to ddr_top_dqs[5]
+set_location_assignment PIN_U5 -to ddr_top_dqs[6]
+set_location_assignment PIN_V1 -to ddr_top_dqs[7]
+set_location_assignment PIN_W9 -to ddr_top_dqs[8]
+set_location_assignment PIN_D5 -to ddr_top_dqs_n[0]
+set_location_assignment PIN_C6 -to ddr_top_dqs_n[1]
+set_location_assignment PIN_F3 -to ddr_top_dqs_n[2]
+set_location_assignment PIN_G6 -to ddr_top_dqs_n[3]
+set_location_assignment PIN_N11 -to ddr_top_dqs_n[4]
+set_location_assignment PIN_N2 -to ddr_top_dqs_n[5]
+set_location_assignment PIN_U6 -to ddr_top_dqs_n[6]
+set_location_assignment PIN_V2 -to ddr_top_dqs_n[7]
+set_location_assignment PIN_W10 -to ddr_top_dqs_n[8]
+set_location_assignment PIN_E6 -to ddr_top_dbi_n[0]
+set_location_assignment PIN_C8 -to ddr_top_dbi_n[1]
+set_location_assignment PIN_E2 -to ddr_top_dbi_n[2]
+set_location_assignment PIN_J8 -to ddr_top_dbi_n[3]
+set_location_assignment PIN_J10 -to ddr_top_dbi_n[4]
+set_location_assignment PIN_M1 -to ddr_top_dbi_n[5]
+set_location_assignment PIN_V7 -to ddr_top_dbi_n[6]
+set_location_assignment PIN_T4 -to ddr_top_dbi_n[7]
+set_location_assignment PIN_V11 -to ddr_top_dbi_n[8]
+set_location_assignment PIN_F5 -to ddr_top_dq[0]
+set_location_assignment PIN_C4 -to ddr_top_dq[1]
+set_location_assignment PIN_C3 -to ddr_top_dq[2]
+set_location_assignment PIN_D3 -to ddr_top_dq[3]
+set_location_assignment PIN_C2 -to ddr_top_dq[4]
+set_location_assignment PIN_F7 -to ddr_top_dq[5]
+set_location_assignment PIN_E7 -to ddr_top_dq[6]
+set_location_assignment PIN_D6 -to ddr_top_dq[7]
+set_location_assignment PIN_C7 -to ddr_top_dq[8]
+set_location_assignment PIN_D8 -to ddr_top_dq[9]
+set_location_assignment PIN_B7 -to ddr_top_dq[10]
+set_location_assignment PIN_B5 -to ddr_top_dq[11]
+set_location_assignment PIN_F8 -to ddr_top_dq[12]
+set_location_assignment PIN_B4 -to ddr_top_dq[13]
+set_location_assignment PIN_A5 -to ddr_top_dq[14]
+set_location_assignment PIN_E8 -to ddr_top_dq[15]
+set_location_assignment PIN_D1 -to ddr_top_dq[16]
+set_location_assignment PIN_G1 -to ddr_top_dq[17]
+set_location_assignment PIN_C1 -to ddr_top_dq[18]
+set_location_assignment PIN_G2 -to ddr_top_dq[19]
+set_location_assignment PIN_E1 -to ddr_top_dq[20]
+set_location_assignment PIN_F4 -to ddr_top_dq[21]
+set_location_assignment PIN_F2 -to ddr_top_dq[22]
+set_location_assignment PIN_H2 -to ddr_top_dq[23]
+set_location_assignment PIN_K8 -to ddr_top_dq[24]
+set_location_assignment PIN_G7 -to ddr_top_dq[25]
+set_location_assignment PIN_G9 -to ddr_top_dq[26]
+set_location_assignment PIN_J6 -to ddr_top_dq[27]
+set_location_assignment PIN_H8 -to ddr_top_dq[28]
+set_location_assignment PIN_F9 -to ddr_top_dq[29]
+set_location_assignment PIN_H7 -to ddr_top_dq[30]
+set_location_assignment PIN_H6 -to ddr_top_dq[31]
+set_location_assignment PIN_J9 -to ddr_top_dq[32]
+set_location_assignment PIN_K11 -to ddr_top_dq[33]
+set_location_assignment PIN_J11 -to ddr_top_dq[34]
+set_location_assignment PIN_N13 -to ddr_top_dq[35]
+set_location_assignment PIN_M12 -to ddr_top_dq[36]
+set_location_assignment PIN_K10 -to ddr_top_dq[37]
+set_location_assignment PIN_N12 -to ddr_top_dq[38]
+set_location_assignment PIN_M11 -to ddr_top_dq[39]
+set_location_assignment PIN_P4 -to ddr_top_dq[40]
+set_location_assignment PIN_P1 -to ddr_top_dq[41]
+set_location_assignment PIN_N3 -to ddr_top_dq[42]
+set_location_assignment PIN_R3 -to ddr_top_dq[43]
+set_location_assignment PIN_N4 -to ddr_top_dq[44]
+set_location_assignment PIN_R2 -to ddr_top_dq[45]
+set_location_assignment PIN_M2 -to ddr_top_dq[46]
+set_location_assignment PIN_R1 -to ddr_top_dq[47]
+set_location_assignment PIN_R5 -to ddr_top_dq[48]
+set_location_assignment PIN_U7 -to ddr_top_dq[49]
+set_location_assignment PIN_T5 -to ddr_top_dq[50]
+set_location_assignment PIN_T7 -to ddr_top_dq[51]
+set_location_assignment PIN_P5 -to ddr_top_dq[52]
+set_location_assignment PIN_W6 -to ddr_top_dq[53]
+set_location_assignment PIN_P6 -to ddr_top_dq[54]
+set_location_assignment PIN_W5 -to ddr_top_dq[55]
+set_location_assignment PIN_U4 -to ddr_top_dq[56]
+set_location_assignment PIN_W4 -to ddr_top_dq[57]
+set_location_assignment PIN_T2 -to ddr_top_dq[58]
+set_location_assignment PIN_V4 -to ddr_top_dq[59]
+set_location_assignment PIN_U2 -to ddr_top_dq[60]
+set_location_assignment PIN_U1 -to ddr_top_dq[61]
+set_location_assignment PIN_T3 -to ddr_top_dq[62]
+set_location_assignment PIN_W3 -to ddr_top_dq[63]
+set_location_assignment PIN_R7 -to ddr_top_dq[64]
+set_location_assignment PIN_V8 -to ddr_top_dq[65]
+set_location_assignment PIN_T8 -to ddr_top_dq[66]
+set_location_assignment PIN_U9 -to ddr_top_dq[67]
+set_location_assignment PIN_T9 -to ddr_top_dq[68]
+set_location_assignment PIN_V9 -to ddr_top_dq[69]
+set_location_assignment PIN_U11 -to ddr_top_dq[70]
+set_location_assignment PIN_R6 -to ddr_top_dq[71]
+set_location_assignment PIN_L2 -to ddr_top_rzq
+
+# DDR4 bottom side: reference clock Y3 (266.667 MHz, LVDS)
+set_location_assignment PIN_AG5 -to clk_y3
+set_location_assignment PIN_AG6 -to "clk_y3(n)"
+set_instance_assignment -name IO_STANDARD LVDS -to clk_y3
+set_location_assignment PIN_AK1 -to ddr_bot_ck
+set_location_assignment PIN_AK2 -to ddr_bot_ck_n
+set_location_assignment PIN_AM1 -to ddr_bot_cke
+set_location_assignment PIN_AM2 -to ddr_bot_cs_n
+set_location_assignment PIN_AL2 -to ddr_bot_act_n
+set_location_assignment PIN_AN3 -to ddr_bot_a[0]
+set_location_assignment PIN_AM4 -to ddr_bot_a[1]
+set_location_assignment PIN_AL3 -to ddr_bot_a[2]
+set_location_assignment PIN_AL4 -to ddr_bot_a[3]
+set_location_assignment PIN_AL5 -to ddr_bot_a[4]
+set_location_assignment PIN_AK5 -to ddr_bot_a[5]
+set_location_assignment PIN_AK6 -to ddr_bot_a[6]
+set_location_assignment PIN_AJ6 -to ddr_bot_a[7]
+set_location_assignment PIN_AK3 -to ddr_bot_a[8]
+set_location_assignment PIN_AJ4 -to ddr_bot_a[9]
+set_location_assignment PIN_AJ5 -to ddr_bot_a[10]
+set_location_assignment PIN_AH6 -to ddr_bot_a[11]
+set_location_assignment PIN_AG7 -to ddr_bot_a[12]
+set_location_assignment PIN_AJ3 -to ddr_bot_a[13]
+set_location_assignment PIN_AH3 -to ddr_bot_a[14]
+set_location_assignment PIN_AF7 -to ddr_bot_a[15]
+set_location_assignment PIN_AE7 -to ddr_bot_a[16]
+set_location_assignment PIN_AF5 -to ddr_bot_ba[0]
+set_location_assignment PIN_AH4 -to ddr_bot_ba[1]
+set_location_assignment PIN_AG4 -to ddr_bot_bg
+set_location_assignment PIN_AH2 -to ddr_bot_par
+set_location_assignment PIN_Y3 -to ddr_bot_alert_n
+set_location_assignment PIN_AR1 -to ddr_bot_odt
+set_location_assignment PIN_AN2 -to ddr_bot_reset_n
+set_location_assignment PIN_AA2 -to ddr_bot_dqs[0]
+set_location_assignment PIN_AE5 -to ddr_bot_dqs[1]
+set_location_assignment PIN_AA7 -to ddr_bot_dqs[2]
+set_location_assignment PIN_AF8 -to ddr_bot_dqs[3]
+set_location_assignment PIN_AG9 -to ddr_bot_dqs[4]
+set_location_assignment PIN_AN7 -to ddr_bot_dqs[5]
+set_location_assignment PIN_AR5 -to ddr_bot_dqs[6]
+set_location_assignment PIN_AW6 -to ddr_bot_dqs[7]
+set_location_assignment PIN_AH1 -to ddr_bot_dqs[8]
+set_location_assignment PIN_AA3 -to ddr_bot_dqs_n[0]
+set_location_assignment PIN_AE6 -to ddr_bot_dqs_n[1]
+set_location_assignment PIN_AA8 -to ddr_bot_dqs_n[2]
+set_location_assignment PIN_AE8 -to ddr_bot_dqs_n[3]
+set_location_assignment PIN_AG10 -to ddr_bot_dqs_n[4]
+set_location_assignment PIN_AM7 -to ddr_bot_dqs_n[5]
+set_location_assignment PIN_AP6 -to ddr_bot_dqs_n[6]
+set_location_assignment PIN_AV6 -to ddr_bot_dqs_n[7]
+set_location_assignment PIN_AG1 -to ddr_bot_dqs_n[8]
+set_location_assignment PIN_AB4 -to ddr_bot_dbi_n[0]
+set_location_assignment PIN_AB6 -to ddr_bot_dbi_n[1]
+set_location_assignment PIN_AA10 -to ddr_bot_dbi_n[2]
+set_location_assignment PIN_AF10 -to ddr_bot_dbi_n[3]
+set_location_assignment PIN_AH8 -to ddr_bot_dbi_n[4]
+set_location_assignment PIN_AL9 -to ddr_bot_dbi_n[5]
+set_location_assignment PIN_AP3 -to ddr_bot_dbi_n[6]
+set_location_assignment PIN_AU6 -to ddr_bot_dbi_n[7]
+set_location_assignment PIN_AC2 -to ddr_bot_dbi_n[8]
+set_location_assignment PIN_AB1 -to ddr_bot_dq[0]
+set_location_assignment PIN_AA4 -to ddr_bot_dq[1]
+set_location_assignment PIN_AB2 -to ddr_bot_dq[2]
+set_location_assignment PIN_Y1 -to ddr_bot_dq[3]
+set_location_assignment PIN_AC3 -to ddr_bot_dq[4]
+set_location_assignment PIN_Y2 -to ddr_bot_dq[5]
+set_location_assignment PIN_AC4 -to ddr_bot_dq[6]
+set_location_assignment PIN_W1 -to ddr_bot_dq[7]
+set_location_assignment PIN_AD6 -to ddr_bot_dq[8]
+set_location_assignment PIN_Y7 -to ddr_bot_dq[9]
+set_location_assignment PIN_AD5 -to ddr_bot_dq[10]
+set_location_assignment PIN_Y6 -to ddr_bot_dq[11]
+set_location_assignment PIN_AC6 -to ddr_bot_dq[12]
+set_location_assignment PIN_AA5 -to ddr_bot_dq[13]
+set_location_assignment PIN_AD4 -to ddr_bot_dq[14]
+set_location_assignment PIN_Y5 -to ddr_bot_dq[15]
+set_location_assignment PIN_AB9 -to ddr_bot_dq[16]
+set_location_assignment PIN_Y10 -to ddr_bot_dq[17]
+set_location_assignment PIN_AA9 -to ddr_bot_dq[18]
+set_location_assignment PIN_Y8 -to ddr_bot_dq[19]
+set_location_assignment PIN_AB11 -to ddr_bot_dq[20]
+set_location_assignment PIN_W8 -to ddr_bot_dq[21]
+set_location_assignment PIN_AB10 -to ddr_bot_dq[22]
+set_location_assignment PIN_AB7 -to ddr_bot_dq[23]
+set_location_assignment PIN_AE10 -to ddr_bot_dq[24]
+set_location_assignment PIN_AD9 -to ddr_bot_dq[25]
+set_location_assignment PIN_AE11 -to ddr_bot_dq[26]
+set_location_assignment PIN_AC9 -to ddr_bot_dq[27]
+set_location_assignment PIN_AD8 -to ddr_bot_dq[28]
+set_location_assignment PIN_AC8 -to ddr_bot_dq[29]
+set_location_assignment PIN_AD10 -to ddr_bot_dq[30]
+set_location_assignment PIN_AC11 -to ddr_bot_dq[31]
+set_location_assignment PIN_AH11 -to ddr_bot_dq[32]
+set_location_assignment PIN_AJ8 -to ddr_bot_dq[33]
+set_location_assignment PIN_AJ11 -to ddr_bot_dq[34]
+set_location_assignment PIN_AJ9 -to ddr_bot_dq[35]
+set_location_assignment PIN_AF12 -to ddr_bot_dq[36]
+set_location_assignment PIN_AH9 -to ddr_bot_dq[37]
+set_location_assignment PIN_AG12 -to ddr_bot_dq[38]
+set_location_assignment PIN_AG11 -to ddr_bot_dq[39]
+set_location_assignment PIN_AK10 -to ddr_bot_dq[40]
+set_location_assignment PIN_AM6 -to ddr_bot_dq[41]
+set_location_assignment PIN_AK8 -to ddr_bot_dq[42]
+set_location_assignment PIN_AN6 -to ddr_bot_dq[43]
+set_location_assignment PIN_AL8 -to ddr_bot_dq[44]
+set_location_assignment PIN_AL7 -to ddr_bot_dq[45]
+set_location_assignment PIN_AM9 -to ddr_bot_dq[46]
+set_location_assignment PIN_AK7 -to ddr_bot_dq[47]
+set_location_assignment PIN_AU1 -to ddr_bot_dq[48]
+set_location_assignment PIN_AR3 -to ddr_bot_dq[49]
+set_location_assignment PIN_AT2 -to ddr_bot_dq[50]
+set_location_assignment PIN_AP4 -to ddr_bot_dq[51]
+set_location_assignment PIN_AU2 -to ddr_bot_dq[52]
+set_location_assignment PIN_AN4 -to ddr_bot_dq[53]
+set_location_assignment PIN_AT3 -to ddr_bot_dq[54]
+set_location_assignment PIN_AP5 -to ddr_bot_dq[55]
+set_location_assignment PIN_AU5 -to ddr_bot_dq[56]
+set_location_assignment PIN_AU4 -to ddr_bot_dq[57]
+set_location_assignment PIN_AR7 -to ddr_bot_dq[58]
+set_location_assignment PIN_AT4 -to ddr_bot_dq[59]
+set_location_assignment PIN_AV4 -to ddr_bot_dq[60]
+set_location_assignment PIN_AR6 -to ddr_bot_dq[61]
+set_location_assignment PIN_AW5 -to ddr_bot_dq[62]
+set_location_assignment PIN_AW4 -to ddr_bot_dq[63]
+set_location_assignment PIN_AE1 -to ddr_bot_dq[64]
+set_location_assignment PIN_AD3 -to ddr_bot_dq[65]
+set_location_assignment PIN_AF2 -to ddr_bot_dq[66]
+set_location_assignment PIN_AE2 -to ddr_bot_dq[67]
+set_location_assignment PIN_AD1 -to ddr_bot_dq[68]
+set_location_assignment PIN_AE3 -to ddr_bot_dq[69]
+set_location_assignment PIN_AG2 -to ddr_bot_dq[70]
+set_location_assignment PIN_AF3 -to ddr_bot_dq[71]
+set_location_assignment PIN_AH7 -to ddr_bot_rzq

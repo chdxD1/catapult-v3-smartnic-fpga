@@ -9,6 +9,7 @@
  *   0x0009 nic40am:   same map, qsfp40am revision on the NIC lanes
  *   0x000A bitw:      same map, bump-in-the-wire (both links)
  *   0x0005 qsfp40, 0x0006 qsfp40am: I2C bus 1 at +0x200
+ *   0x0030 ddr4:      I2C bus 2 (sensors) at +0x100, die temperature at +0x60
  * Userspace keeps mmap access to BAR0 (sysfs resource0); only the I2C cores should not be driven from both sides.
  */
 #include <linux/module.h>
@@ -75,6 +76,10 @@ static const struct cat_layout layout_nic40am = {	/* qsfp40am revision on the NI
 static const struct cat_layout layout_bitw = {		/* bump-in-the-wire: same sensor map as qsfp40am */
 	.name = "bitw", .i2c_off = { 0x300, 0x200 }, .i2c_label = { "bus 2 sensors", "bus 1 retimer/QSFP" },
 	.tsd_off = 0x180, .client_type = "tmp411", .client_addr = 0x4c, .i2c_clk_hz = 100000000,
+};
+static const struct cat_layout layout_ddr4 = {		/* DDR4 bring-up: sensors as in telemetry, no bus 1 */
+	.name = "ddr4", .i2c_off = { 0x100, 0 }, .i2c_label = { "bus 2 sensors", NULL },
+	.tsd_off = 0x60, .client_type = "tmp411", .client_addr = 0x4c, .i2c_clk_hz = 250000000,
 };
 static const struct cat_layout layout_qsfp = {
 	.name = "qsfp40", .i2c_off = { 0x200, 0 }, .i2c_label = { "bus 1 retimer/QSFP", NULL }, .i2c_clk_hz = 250000000,
@@ -274,6 +279,7 @@ static const struct pci_device_id cat_ids[] = {
 	{ PCI_DEVICE_SUB(0x1172, 0xca7a, 0x1172, 0x0007), .driver_data = (kernel_ulong_t)&layout_qsfp40am },
 	{ PCI_DEVICE_SUB(0x1172, 0xca7a, 0x1172, 0x0009), .driver_data = (kernel_ulong_t)&layout_nic40am },
 	{ PCI_DEVICE_SUB(0x1172, 0xca7a, 0x1172, 0x000a), .driver_data = (kernel_ulong_t)&layout_bitw },
+	{ PCI_DEVICE_SUB(0x1172, 0xca7a, 0x1172, 0x0030), .driver_data = (kernel_ulong_t)&layout_ddr4 },
 	{ }
 };
 MODULE_DEVICE_TABLE(pci, cat_ids);

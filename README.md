@@ -19,6 +19,7 @@ What this means in practice:
 | LEDs, JTAG flow | `blinky` | load over the on-board FT232H with OpenOCD (no Quartus programmer needed) |
 | PCIe endpoint, BAR0 register map | `pcie_leds` | Arria 10 PCIe hard IP (Avalon-MM), Gen3 x4 on the first edge interface |
 | Sensors over I2C, die temperature | `telemetry` | TMP411, LM25066, MP2958, retimer and QSFP module over the two I2C buses |
+| **DDR4, both channels** | `ddr4` | the two 72-bit channels (DDR4-2133, Intel hard memory controller, no ECC: 576-bit words, 2.25 GiB per channel) next to a PCIe endpoint; per channel a tester in the FPGA (`ddrtest.v`: full-speed pattern passes over the whole channel, random-write benchmark, single-word peek/poke with byte enables) driven by `Tools/ddr4.py`. Calibration passes every time, 50 full passes over both channels without an error, data retained over minutes. Sequential 18.3 GB/s write and read per channel; random writes 80 million per second per channel (242 million while they stay in open rows). Needs a speed grade 2 device in the project (the memory controller runs at 533 MHz) and one common reset for both interfaces (they share an I/O column and its calibration processor) |
 | Configuration flash read-out | `flashdump` | dump of the factory image for safekeeping |
 | QSFP: hard 10GBASE-R PCS per lane | `qsfp40` | loopback through the retimer |
 | QSFP: soft 40GBASE-R PCS with alignment markers | `qsfp40am` | **40 GbE link with a ConnectX-3 Pro over a passive DAC**, frames decoded |
@@ -66,7 +67,7 @@ Quartus Prime Standard 25.1 (the Arria 10 GX 1150 needs a licence). `Tools/build
 ## TODO
 - PAUSE towards the host NIC under oversubscription (50G host side into the 40G fabric port drops in the FIFO today)
 - policy routing
-- second PCIe interface and the DDR4 channels
+- second PCIe interface
 
 ## External resources
 - [tow3rs/catapult-v3-smartnic-re](https://github.com/tow3rs/catapult-v3-smartnic-re) – the hardware documentation this work stands on
