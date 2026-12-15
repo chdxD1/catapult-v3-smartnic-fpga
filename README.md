@@ -13,6 +13,28 @@ What this means in practice:
 - the FPGA sits between the NIC's Ethernet lanes and the QSFP port and forwards frames in both directions
 - the target is a **VXLAN EVPN** leaf in the FPGA: the fabric side is the underlay port, the host side carries workload VLANs mapped to VNIs, FRR in a container does BGP EVPN over a punt/inject channel, and the FPGA data plane does classification, MAC/IP lookups, VXLAN encapsulation and decapsulation, policy and mirroring rules
 
+## Card variants
+The PCI Express card exists in (at least) two assemblies on the same PCB. The label on the back (`MSPN`) tells them apart; eBay titles usually quote it.
+
+| | with NIC | without NIC |
+|---|---|---|
+| assembly (MSPN, back label) | **M1037380** (e.g. `-005`) | **M1040125** (e.g. `-001`) |
+| PCB (silkscreen next to the MAC label) | | M1037382-001 |
+| board EEPROM (FRU at 0x51 on bus 2) | board `M1037381-004`, product `M1037380-005` | |
+| ConnectX-4 Lx + OCuLink 8i | populated | **both footprints empty**; the power stage around them is populated |
+| FPGA, DDR4, QSFP cage + retimer, configuration flash | populated | populated |
+| factory shell on PCIe | `1414:b204` and `1414:b205` (subsystem `0400`) on the two x8 interfaces | `1414:b204` + `1414:b284` (function 0 and 1 of the first interface, subsystem `0401`) |
+
+Everything on the FPGA side (pin mapping, QSFP, PCIe edge, DDR4, sensors) is the same, and all bitstreams here load on both. Only the NIC-facing designs (`niclisten`, `nicprbs`, `nic40am`, `bitw`) need the variant with the ConnectX-4 Lx. Without it the card is still a complete 40G FPGA card: QSFP and PCIe on the FPGA, e.g. as line-rate traffic source or as a NIC with its own DMA engine.
+
+The variant without the NIC (M1040125-001): heatsink side with the empty ConnectX-4 Lx and OCuLink (U32) footprints top right, and the back with the label.
+
+<p><img src="Docs/variants/m1040125-001-front.jpg" width="45%"> <img src="Docs/variants/m1040125-001-back.jpg" width="45%"></p>
+
+Observed on the variant without the NIC in a chipset-attached x4 slot: I2C bus 2 (sensors, FRU EEPROM) is unreliable (scans change between runs, reads NACK, "arbitration lost" at 100, 20 and 5 kHz) and shows traffic while the FPGA's master is idle. The suspicion is the slot's SMBus pins (B5/B6, also on bus 2) carrying the mainboard's own SMBus master; not yet confirmed. The die temperature sensor and bus 1 (retimer, QSFP) are unaffected.
+
+Several cards in one host: set `CATAPULT_CARD=<n>` for `Tools/program.sh` and the Python tools, see `Tools/README.md`.
+
 ## What works
 | piece | project | notes |
 |---|---|---|

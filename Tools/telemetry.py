@@ -9,6 +9,7 @@
 Register map: see telemetry_sys.tcl. I2C master = Avalon I2C (Master) Intel FPGA IP at BAR0+0x100.
 """
 import argparse, ctypes, glob, mmap, os, struct, sys, time, datetime
+import cardsel
 
 VENDOR, DEVICE = 0x1172, 0xCA7A
 R = {"leds": 0x00, "magic": 0x10, "uptime": 0x20, "scratch": 0x30, "sysid": 0x40, "timestamp": 0x44,
@@ -27,13 +28,7 @@ ISR_NACK, ISR_ARBLOST, ISR_RXOVER = 1 << 2, 1 << 3, 1 << 4
 
 
 def find_device():
-    for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
-        try:
-            if (int(open(d + "/vendor").read(), 16), int(open(d + "/device").read(), 16)) == (VENDOR, DEVICE):
-                return d
-        except OSError:
-            pass
-    sys.exit(f"no PCI device {VENDOR:04x}:{DEVICE:04x}; load the bitstream and warm-reboot")
+    return cardsel.find(VENDOR, DEVICE, missing=f"no PCI device {VENDOR:04x}:{DEVICE:04x}; load the bitstream and warm-reboot")
 
 
 class Bar0:

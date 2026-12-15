@@ -9,6 +9,7 @@
 Register map: niclisten_sys.tcl. Line rate = rx_clkout x 64 (Enhanced PCS, 64-bit PMA width).
 """
 import argparse, ctypes, glob, mmap, os, sys, time, collections
+import cardsel
 
 VENDOR, DEVICE = 0x1172, 0xCA7A
 R = {"magic": 0x10, "sysid": 0x40, "lctl": 0x60, "lstat": 0x70, "freq": 0x80, "cap": 0x10000, "capstride": 0x4000}
@@ -17,11 +18,7 @@ BLOCK_TYPES = {0x1E: "C (idle/err)", 0x2D: "O4+S4", 0x33: "S4", 0x4B: "O0 ordere
                0x87: "T0", 0x99: "T1", 0xAA: "T2", 0xB4: "T3", 0xCC: "T4", 0xD2: "T5", 0xE1: "T6", 0xFF: "T7"}
 
 def find_device():
-    for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
-        try:
-            if (int(open(d + "/vendor").read(), 16), int(open(d + "/device").read(), 16)) == (VENDOR, DEVICE): return d
-        except OSError: pass
-    sys.exit("niclisten device (1172:ca7a) not found")
+    return cardsel.find(VENDOR, DEVICE, missing="niclisten device (1172:ca7a) not found")
 
 class Bar0:
     def __init__(self, d):

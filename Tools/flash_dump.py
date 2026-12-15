@@ -5,17 +5,14 @@
 Reads 16 KiB blocks into the FPGA buffer and copies them over PCIe; prints progress.
 """
 import argparse, ctypes, glob, mmap, os, struct, sys, time, hashlib
+import cardsel
 
 VENDOR, DEVICE = 0x1172, 0xCA7A
 R = {"magic": 0x10, "faddr": 0x60, "fctl": 0x70, "fstat": 0x80, "buf": 0x4000}
 BLOCK = 16384
 
 def find_device():
-    for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
-        try:
-            if (int(open(d + "/vendor").read(), 16), int(open(d + "/device").read(), 16)) == (VENDOR, DEVICE): return d
-        except OSError: pass
-    sys.exit("flashdump device not found")
+    return cardsel.find(VENDOR, DEVICE, missing="flashdump device not found")
 
 class Bar0:
     def __init__(self, d):

@@ -7,6 +7,7 @@
   sudo tools/pcie_regs.py --watch         # dump once per second
 """
 import argparse, ctypes, glob, mmap, os, struct, sys, time, datetime
+import cardsel
 
 VENDOR, DEVICE = 0x1172, 0xCA7A
 REGS = {  # BAR0 byte offsets, see pcie_leds_sys.tcl
@@ -22,14 +23,7 @@ LTSSM = {  # Intel Arria 10 hard IP ltssmstate encoding
     0x1D: "Recovery.Eq.Phase2", 0x1E: "Recovery.Eq.Phase3"}
 
 def find_device():
-    for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
-        try:
-            v = int(open(d + "/vendor").read(), 16); dev = int(open(d + "/device").read(), 16)
-        except OSError:
-            continue
-        if (v, dev) == (VENDOR, DEVICE):
-            return d
-    sys.exit(f"no PCI device {VENDOR:04x}:{DEVICE:04x} found (is the bitstream loaded and the bus rescanned?)")
+    return cardsel.find(VENDOR, DEVICE)
 
 class Bar0:
     """32-bit register access: mmap of sysfs resource0 accessed through a ctypes uint32 array, so every

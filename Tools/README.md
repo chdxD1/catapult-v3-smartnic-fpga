@@ -23,5 +23,16 @@ Run on the host that has the card in a PCIe slot and the on-board FT232H on USB.
 | `evpn_test.sh` | EVPN topology in namespaces: two workload VLANs and the gateway behind the control VLAN on the host NIC, a Linux VXLAN L2VNI and L3VNI on the far NIC; `setup`, `ping`, `iperf`, `status`, `clean`, `all` |
 | `flash_dump.py`, `eeprom_dump.py` | configuration flash and board EEPROM readers (`flashdump`, `telemetry`) |
 | `u22_sweep.py` | experiment with the U22 level shifter GPIOs (`telemetry`) |
+| `cardsel.py` | card selection for hosts with several cards (`CATAPULT_CARD`), used by the other tools |
+
+With more than one card in the host, `CATAPULT_CARD=<n>` selects a card for `program.sh` and the Python tools (`cardsel.py`). The card table lives on the host, not in the repo: `~/.config/catapult/cards.conf` (of the calling user also under sudo; `CATAPULT_CARDS` overrides the path), one line per card with its number, the USB location of its FT232H (`lsusb -t`, as `bus-port`) and the PCIe ports directly above its endpoints:
+
+```
+# card  jtag  ports
+1       5-4   0000:00:03.1 0000:00:03.2
+2       3-4   0000:03:02.0
+```
+
+`program.sh` then uses only that card's JTAG adapter and removes and rescans only the devices below its ports; with two FT232H and no `CATAPULT_CARD` it refuses to guess. The Python tools pick the matching `1172:ca7a` device and stop if several match without a selection.
 
 All Python tools map BAR0 through sysfs and need root; `evpnd.py` additionally needs `python3-pyroute2`, `evpn_frr.sh` the `frr` package. The Quartus environment is expected in `~/intelFPGA/env.sh`.
