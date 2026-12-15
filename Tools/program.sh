@@ -42,7 +42,14 @@ fi
 # quiesce users of the endpoint first: the fan service polls hwmon and the catapult driver owns the BAR; removing the
 # device under them is suspected to have frozen the host once
 sudo systemctl stop catapult-fan 2>/dev/null || true
-sudo rmmod catapult 2>/dev/null || true
+if [ -n "$card" ]; then
+  # only this card: detach its devices from their drivers, the other card keeps its driver
+  for pcidev in $pcidevs; do
+    [ -e "/sys/bus/pci/devices/$pcidev/driver" ] && echo "$pcidev" | sudo tee "/sys/bus/pci/devices/$pcidev/driver/unbind" >/dev/null
+  done
+else
+  sudo rmmod catapult 2>/dev/null || true
+fi
 for pcidev in $pcidevs; do
   if [ -e "/sys/bus/pci/devices/$pcidev" ]; then
     echo "== removing $pcidev from the PCI bus"
@@ -84,5 +91,7 @@ fi
 if found; then
   for d in $(lspci -D -d "$ids" | cut -d" " -f1 | under_ports); do lspci -nn -s "$d"; done
   for d in $(lspci -D -d "$ids" | cut -d" " -f1 | under_ports); do echo 1 | sudo tee "/sys/bus/pci/devices/$d/enable" >/dev/null 2>&1 || true; done  # memory decoding on when no driver bound (busy = catapult.ko already did it)
-  sudo modprobe catapult 2>/dev/null || true; sudo systemctl start catapult-fan 2>/dev/null || true
+  sudo modprobe catapult 2>/dev/null || true
+  for d in $(lspci -D -d "$ids" | cut -d" " -f1 | under_ports); do echo "$d" | sudo tee /sys/bus/pci/drivers_probe >/dev/null; done
+  sudo systemctl start catapult-fan 2>/dev/null || true
 else echo "(no $ids device; if $rootport is missing the BIOS never saw the card: warm reboot)"; fi
