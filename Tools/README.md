@@ -29,8 +29,8 @@ With more than one card in the host, `CATAPULT_CARD=<n>` selects a card for `pro
 
 ```
 # card  jtag  ports
-1       5-4   0000:00:03.1 0000:00:03.2
-2       3-4   0000:03:02.0
+1       1-2   0000:00:01.1 0000:00:01.2
+2       3-1   0000:02:00.0
 ```
 
 `program.sh` then uses only that card's JTAG adapter and removes and rescans only the devices below its ports; with two FT232H and no `CATAPULT_CARD` it refuses to guess. The Python tools pick the matching `1172:ca7a` device and stop if several match without a selection.

@@ -5,8 +5,8 @@ override with CATAPULT_CARDS). One line per card: number, JTAG adapter USB locat
 directly above the card's endpoint(s):
 
     # card  jtag  ports
-    1       5-4   0000:00:03.1 0000:00:03.2      # first card in the CPU's x16 slot (bifurcated x8/x8)
-    2       3-4   0000:03:02.0                   # second card behind the chipset
+    1       1-2   0000:00:01.1 0000:00:01.2      # e.g. a card in a bifurcated x16 slot (two x8 endpoints)
+    2       3-1   0000:02:00.0                   # e.g. a second card behind a switch
 
 Without CATAPULT_CARD the tools work as before as long as only one matching device is present.
 """
