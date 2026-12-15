@@ -27,7 +27,11 @@ The PCI Express card exists in (at least) two assemblies on the same PCB. The la
 
 Everything on the FPGA side (pin mapping, QSFP, PCIe edge, DDR4, sensors) is the same, and all bitstreams here load on both. Only the NIC-facing designs (`niclisten`, `nicprbs`, `nic40am`, `bitw`) need the variant with the ConnectX-4 Lx. Without it the card is still a complete 40G FPGA card: QSFP and PCIe on the FPGA, e.g. as line-rate traffic source or as a NIC with its own DMA engine.
 
-The variant without the NIC (M1040125-001): heatsink side with the empty ConnectX-4 Lx and OCuLink (U32) footprints top right, and the back with the label.
+With the NIC (M1037380-005): the ConnectX-4 Lx under its own small heatsink top right, the OCuLink 8i cable plugged in next to it, and the back.
+
+<p><img src="Docs/variants/m1037380-005-front.jpg" width="45%"> <img src="Docs/variants/m1037380-005-back.jpg" width="45%"></p>
+
+Without the NIC (M1040125-001): the same corner with the empty ConnectX-4 Lx and OCuLink (U32) footprints, and the back with the label.
 
 <p><img src="Docs/variants/m1040125-001-front.jpg" width="45%"> <img src="Docs/variants/m1040125-001-back.jpg" width="45%"></p>
 

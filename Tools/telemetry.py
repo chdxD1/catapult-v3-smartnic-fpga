@@ -169,6 +169,7 @@ def tsd_celsius(raw):
 class BBReg:
     """read_reg/write_reg on top of BitBang, same interface as I2C (used while the core path is debugged)."""
     def __init__(self, b): self.bb = BitBang(b); self.bb.recover()
+    def probe(self, addr): return self.bb.probe(addr)
     def read_reg(self, addr, reg, n=1):
         bb = self.bb
         if not bb.sda(): bb.recover()

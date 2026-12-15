@@ -19,7 +19,7 @@ ports=""
 if [ -n "$card" ]; then
   line=$(sed 's/#.*//' "$conf" 2>/dev/null | awk -v c="$card" '$1 == c')
   [ -n "$line" ] || { echo "card $card not in $conf" >&2; exit 1; }
-  jtag=$(echo "$line" | awk '{print $2}'); ports=$(echo "$line" | cut -d" " -f3- | xargs)
+  jtag=$(echo "$line" | awk '{print $2}'); ports=$(echo "$line" | awk '{$1 = $2 = ""; print}' | xargs)
   ocd_loc=(-c "adapter usb location $jtag")
   echo "== card $card: JTAG at usb $jtag, PCIe ports $ports"
 elif [ "$(lsusb -d 0403:6014 | wc -l)" -gt 1 ]; then
